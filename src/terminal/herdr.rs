@@ -6,13 +6,14 @@ use vibeconsole_core::herdr;
 
 impl Terminal {
     pub(super) fn go_to_herdr(&mut self, row: &AgentRow) -> Result<()> {
-        if self.herdr_core() && row.state == AgentState::NotRunning {
-            return self.offer_agent_start(&row.name, "herdr");
-        }
         self.actions
             .submit(Action::HerdrFocus(row.name.clone()), None)?;
         self.clear_finished(std::slice::from_ref(&row.name));
-        self.notice = format!("Opening {} in herdr.", row.name);
+        // v9 ticket 182: the worker starts one that isn't running, then shows it.
+        self.notice = match self.herdr_core() && row.state == AgentState::NotRunning {
+            true => format!("Starting {} in herdr.", row.name),
+            false => format!("Opening {} in herdr.", row.name),
+        };
         Ok(())
     }
 }

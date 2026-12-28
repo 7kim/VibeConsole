@@ -693,19 +693,10 @@ fn going_to_an_agent_is_the_same_from_both_pages() {
         ui.agents.states[0].2 = Thinking;
         let [live, page] = [on_live, on_agents].map(|page| {
             ui.notice.clear();
-            // tmux finds no window here and offers a start: Esc.
-            let more = if host == Lives::Tmux {
-                vec![Escape]
-            } else {
-                vec![]
-            };
-            page(
-                &mut ui,
-                pick_row(0).into_iter().chain(keys(&more)).collect(),
-            );
+            page(&mut ui, pick_row(0));
             // Sent, its answer may be in already; not sent, the notice says why.
             let said = std::mem::take(&mut ui.notice);
-            match said == "ok" || said.starts_with("Opening ") {
+            match said == "ok" || said.starts_with("Opening ") || said.starts_with("Starting ") {
                 true => Ok(ran.recv_timeout(SOON).unwrap()),
                 false => Err(said),
             }

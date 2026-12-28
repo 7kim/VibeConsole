@@ -2155,9 +2155,13 @@ fn orca_front_keys(
     cancelled: &dyn Fn() -> bool,
     tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<Option<String>> {
-    let front = bring_forward(ORCA, &crate::front::installed_ids(ORCA), cancelled, tap)?;
+    let ids = crate::front::installed_ids(ORCA);
+    let (front, starting) = open_forward(ORCA, &ids, cancelled, tap)?;
     if let Some(why) = front.withheld(ORCA) {
         return Ok(Some(why));
+    }
+    if starting.is_some() {
+        return Ok(Some(just_started(ORCA)));
     }
     orca_keys(steps, focused_app(gdbus_output), cancelled, tap)
 }
@@ -2198,14 +2202,13 @@ fn t3_press(
         .iter()
         .map(|k| crate::keyboard::key_code(k))
         .collect::<Result<_>>()?;
-    let front = bring_forward(
-        T3_CODE,
-        &crate::front::installed_ids(T3_CODE),
-        cancelled,
-        tap,
-    )?;
+    let ids = crate::front::installed_ids(T3_CODE);
+    let (front, starting) = open_forward(T3_CODE, &ids, cancelled, tap)?;
     if let Some(why) = front.withheld(T3_CODE) {
         return Ok(Err(why));
+    }
+    if starting.is_some() {
+        return Ok(Err(just_started(T3_CODE)));
     }
     // Asked again last, just before the tap.
     if let Some(why) = not_in_front("T3 Code", focused_app(gdbus_output))? {
@@ -2240,8 +2243,212 @@ fn bring_forward(
         &mut crate::front::claim,
     )
 }
+/// v9 ticket 182: how long an app gets from its start to its window in front and its first
+/// answer. Measured 28 Dec 2026 on an empty profile: herdr 1.4 s, Orca 2.2 s, T3 Code 2.5 s.
+const APP_START: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 20_000 });
+const APP_ASKED: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 250 });
+thread_local! {
+    /// On the shared worker, the only one that starts apps: when each desktop ID was last
+    /// launched, by any button, until its window is seen. A press meanwhile waits for that copy.
+    static LAUNCHED: std::cell::RefCell<std::collections::HashMap<String, Instant>> = std::cell::RefCell::default();
+    /// When the last start of an app, or of a jump's agent, ended ([`Starting`]).
+    /// The running job only shows an agent that waits for an answer: one that has ended since is
+    /// not started again.
+    static SHOWS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STARTS_ENDED: std::cell::RefCell<std::collections::HashMap<String, Instant>> = std::cell::RefCell::default();
+}
+/// How long a started app's window gets to become the one in front, before a go to runs anyway.
+const APP_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
+/// [`launch`], noted for [`open_forward`].
+fn launch_noted(path: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    let id = desktop_id(path).unwrap_or_default();
+    // Noted first: a launch cancelled halfway may still open it.
+    LAUNCHED.with_borrow_mut(|at| at.insert(id.clone(), Instant::now()));
+    let said = launch(path, &cancelled);
+    if said.is_err() && !cancelled() {
+        LAUNCHED.with_borrow_mut(|at| at.remove(&id));
+    }
+    said
+}
+/// v9 ticket 182: held while an app, or the agent of a jump (its saved form), starts: presses
+/// for it made meanwhile are ignored ([`pressed_while_starting`]).
+struct Starting {
+    what: String,
+    until: Instant,
+}
+impl Starting {
+    fn new(what: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            until: Instant::now() + APP_START,
+        }
+    }
+    /// A pause between two asks; the reason once the time is over or the press is cancelled.
+    fn wait(&self, late: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        if cancelled() {
+            return Err(format!("start {}: cancelled; nothing sent", self.what).into());
+        }
+        if Instant::now() >= self.until {
+            let limit = APP_START.as_secs();
+            let what = &self.what;
+            return Err(
+                format!("start {what}: {late} within {limit} seconds; nothing sent").into(),
+            );
+        }
+        thread::sleep(APP_ASKED);
+        Ok(())
+    }
+}
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTS_ENDED.with_borrow_mut(|ended| {
+            ended.insert(std::mem::take(&mut self.what), Instant::now());
+        });
+    }
+}
+/// Whether `action`, pressed at `at`, was pressed before the start of its app or agent ended.
+fn pressed_while_starting(action: &Action, at: Instant) -> bool {
+    let app = match action {
+        Action::T3(_) | Action::T3Thread(_) => T3_CODE,
+        Action::OrcaKeys(_) | Action::OrcaJump { .. } => ORCA,
+        Action::HerdrWindow(_) | Action::HerdrFocus(_) => HERDR,
+        Action::CodexChat(_)
+        | Action::NewChat {
+            app: ChatApp::Codex,
+            ..
+        } => CODEX_APP,
+        Action::TmuxJump(_) | Action::RexAttach(_) => "",
+        Action::Sequence(steps) => {
+            return steps.iter().any(
+                |step| matches!(step, Step::Do(action) if pressed_while_starting(action, at)),
+            );
+        }
+        _ => return false,
+    };
+    STARTS_ENDED.with_borrow(|ended| {
+        [app, &action.encode()]
+            .iter()
+            .any(|what| ended.get(*what).is_some_and(|ended| at <= *ended))
+    })
+}
+/// What a next, previous, new or sidebar command comes to when its app had to be started.
+fn just_started(app: &str) -> String {
+    format!("Started {app}, it wasn't running; press again for its command")
+}
+/// v9 ticket 182: [`bring_forward`], and an app that has no window is started first, by its
+/// installed desktop entry, and waited for. The [`Starting`] says that it was started now.
+fn open_forward(
+    app: &str,
+    ids: &[String],
+    cancelled: &dyn Fn() -> bool,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
+) -> Result<(crate::front::Front, Option<Starting>)> {
+    use crate::front::Front;
+    let mut front = bring_forward(app, ids, cancelled, tap)?;
+    let seen = || LAUNCHED.with_borrow_mut(|at| at.retain(|id, _| !ids.contains(id)));
+    if front != Front::Closed {
+        seen();
+        return Ok((front, None));
+    }
+    let Some((id, path)) = crate::front::entry(ids) else {
+        return Ok((front, None)); // its own link opens it
+    };
+    let starting = Starting::new(app);
+    // Its window takes the focus by itself: that change cancels nothing.
+    crate::front::claim(&id);
+    let opening = LAUNCHED.with_borrow(|at| at.get(&id).is_some_and(|at| at.elapsed() < APP_START));
+    if !opening {
+        launch_noted(&path, cancelled).map_err(|e| format!("start {app}: {e}; nothing sent"))?;
+    }
+    let mut opened = None;
+    loop {
+        starting.wait("its window didn't open", cancelled)?;
+        if !crate::front::is_open(ids, &mut |args| command(BUS, args, &cancelled)) {
+            continue;
+        }
+        seen();
+        let opened = *opened.get_or_insert_with(Instant::now);
+        front = bring_forward(app, ids, cancelled, tap)?;
+        // A splash window beside its own passes; two windows of its own stay.
+        let done = match front {
+            Front::Ready(_) | Front::Unavailable(_) => true,
+            Front::Not(_) => opened.elapsed() >= APP_SETTLE,
+            Front::Closed | Front::NoEntry => false,
+        };
+        if done {
+            return Ok((front, Some(starting)));
+        }
+    }
+}
+/// v9 ticket 182: whether a started `app` takes commands yet; one that can't be asked does.
+fn app_answers(app: &str, cancelled: &dyn Fn() -> bool) -> bool {
+    match app {
+        T3_CODE => crate::t3::answers(cancelled),
+        HERDR => crate::herdr::window_answers(cancelled),
+        ORCA if orca_program().is_ok() => {
+            let said = orca_command(&strings(&["status", "--json"]), &cancelled);
+            orca_value(&said)["result"]["runtime"]["state"] == "ready"
+        }
+        _ => true,
+    }
+}
+/// v9 ticket 182: starts the 3 Agents agent `is` finds, as a prompt to it does. None: there is
+/// no such agent, so nothing can be started.
+fn start_stopped(
+    is: impl Fn(&crate::mappings::Agent) -> bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<String>> {
+    let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+    let Some(agent) = (config.agents.iter()).find(|a| is(a) && !SHOWS_ONLY.get()) else {
+        return Ok(None);
+    };
+    reach_agent(&agent.name, crate::mappings::Ability::Start, cancelled)?;
+    Ok(Some(agent.name.clone()))
+}
+/// v9 ticket 182: `go` to an agent; one that isn't running (`stopped`, its host's words) is
+/// started once, and then gone to.
+fn go_or_start(
+    action: &Action,
+    stopped: &str,
+    is: impl Fn(&crate::mappings::Agent) -> bool,
+    cancelled: &dyn Fn() -> bool,
+    go: &dyn Fn() -> Result<String>,
+) -> Result<String> {
+    let error = match go() {
+        Err(e) if e.to_string().ends_with(stopped) => e,
+        said => return said,
+    };
+    let _starting = Starting::new(action.encode());
+    let name = start_stopped(is, cancelled)?.ok_or(error)?;
+    Ok(format!("Started {name}; {}", go()?))
+}
+/// `said`, and why `app` isn't in front.
+fn with_notice(app: &str, front: &crate::front::Front, said: String) -> String {
+    match front.notice(app) {
+        // herdr without a window opened a terminal of its own, in front by itself.
+        Some(notice) if !said.ends_with(crate::herdr::IN_A_TERMINAL) => {
+            format!("{said}; {notice}")
+        }
+        _ => said,
+    }
+}
+/// One command to herdr's window. `Ok(Err(why))`: herdr was only started now.
+fn herdr_window(
+    word: &str,
+    cancelled: &dyn Fn() -> bool,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
+) -> Result<std::result::Result<String, String>> {
+    let ids = crate::front::installed_ids(HERDR);
+    let (front, starting) = open_forward(HERDR, &ids, cancelled, tap)?;
+    if starting.is_some() {
+        return Ok(Err(just_started(HERDR)));
+    }
+    let said = crate::herdr::window(word, cancelled)?;
+    Ok(Ok(with_notice(HERDR, &front, said)))
+}
 /// v9 ticket 181: a non-key action or a link: `app` brought forward first, then `act`, which
 /// runs as before when it can't be (with the reason after its own words).
+/// v9 ticket 182: an app started now is asked until it answers, then `act` runs.
 fn with_front(
     app: &str,
     ids: &[String],
@@ -2249,15 +2456,19 @@ fn with_front(
     tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
     act: impl FnOnce() -> Result<String>,
 ) -> Result<String> {
-    let front = bring_forward(app, ids, cancelled, tap)?;
-    let said = act()?;
-    Ok(match front.notice(app) {
-        // herdr without a window opened a terminal of its own, in front by itself.
-        Some(notice) if !said.ends_with(crate::herdr::IN_A_TERMINAL) => {
-            format!("{said}; {notice}")
+    let (front, starting) = open_forward(app, ids, cancelled, tap)?;
+    if let Some(starting) = &starting {
+        while cancelled() || !app_answers(app, cancelled) {
+            starting.wait("it opened, but didn't answer", cancelled)?;
         }
-        _ => said,
-    })
+    }
+    let said = act().map(|said| with_notice(app, &front, said));
+    match starting {
+        None => said,
+        Some(_) => said
+            .map(|said| format!("Started {app}; {said}"))
+            .map_err(|e| format!("Started {app}; {e}").into()),
+    }
 }
 /// The agent apps offered first among launchers (v7 ticket 48).
 pub const AGENT_APPS: [&str; 3] = ["Orca", "T3 Code", "herdr"];
@@ -2737,6 +2948,9 @@ pub(crate) fn orca_command(args: &[String], cancelled: &impl Fn() -> bool) -> Re
     Ok(String::from_utf8_lossy(&data).trim().to_string())
 }
 
+fn no_orca_terminal(agent: &str, folder: &str) -> String {
+    format!("Orca: no {agent} terminal in {folder}")
+}
 /// Resolves a unique terminal, optionally requiring an exact local pane.
 pub fn orca_terminal_handle(
     reply: &serde_json::Value,
@@ -2750,7 +2964,7 @@ pub fn orca_terminal_handle(
         .filter(|(a, f, _)| a == agent && same(f, folder));
     let (_, _, handle) = matches
         .next()
-        .ok_or_else(|| format!("Orca: no {agent} terminal in {folder}"))?;
+        .ok_or_else(|| no_orca_terminal(agent, folder))?;
     if matches.next().is_some() {
         return Err(format!("Orca: more than one {agent} terminal in {folder}").into());
     }
@@ -3265,17 +3479,22 @@ pub fn tmux_status(args: &[&str]) -> Result<(bool, String)> {
 /// isn't there is named; nothing else runs.
 /// v9 ticket 181: with a terminal showing session `vibe`, `front` brings that terminal forward
 /// before the window is selected (its notice, when it couldn't); without one a terminal opens.
+/// v9 ticket 182: an agent that isn't there is started by `start` first (false: it can't be).
 fn tmux_jump(
     window: &str,
     tmux: &mut dyn FnMut(&[&str]) -> Result<(bool, String)>,
     open: &mut dyn FnMut() -> Result<()>,
     front: &mut dyn FnMut() -> Result<Option<String>>,
+    start: &mut dyn FnMut() -> Result<bool>,
 ) -> Result<String> {
-    if !tmux(&["has-session", "-t", "=vibe"])?.0 {
-        return Err(format!("tmux: agent {window} isn't running (no session vibe)").into());
-    }
-    let Some(id) = vibe_window(window, tmux)? else {
-        return Err(format!("tmux: agent {window} isn't running").into());
+    let (id, went) = match vibe_window(window, tmux)? {
+        Some(id) => (id, "went to"),
+        None if !start()? => return Err(format!("tmux: agent {window} isn't running").into()),
+        None => {
+            let id = vibe_window(window, tmux)?;
+            let why = "ended at once, or two windows have its name; look in tmux";
+            (id.ok_or(format!("tmux: agent {window} {why}"))?, "started")
+        }
     };
     let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
     let shown = listed && !clients.trim().is_empty();
@@ -3288,14 +3507,14 @@ fn tmux_jump(
     }
     if shown {
         return Ok(match notice {
-            Some(notice) => format!("tmux: went to {window}; {notice}"),
-            None => format!("tmux: went to {window}"),
+            Some(notice) => format!("tmux: {went} {window}; {notice}"),
+            None => format!("tmux: {went} {window}"),
         });
     }
     open()
-        .map_err(|e| format!("tmux: went to {window}, not shown: {e}. Run: tmux attach -t vibe"))?;
+        .map_err(|e| format!("tmux: {went} {window}, not shown: {e}. Run: tmux attach -t vibe"))?;
     Ok(format!(
-        "tmux: went to {window}; terminal opened on session vibe"
+        "tmux: {went} {window}; terminal opened on session vibe"
     ))
 }
 /// An agent a job started and nobody has shown yet.
@@ -3502,6 +3721,46 @@ fn start_turn(cancelled: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'sta
         }
     }
 }
+fn orca_needs_folder(agent: &str) -> String {
+    format!("Orca agent {agent} needs a folder; set one in Settings or Agents")
+}
+/// v9 ticket 182: the one live `kind` session in `folder` or a folder inside it (or `anywhere`),
+/// counted as 1 Live counts them. None: Orca says there is none; several are never guessed.
+fn orca_running(
+    kind: &str,
+    folder: &str,
+    anywhere: bool,
+    mut orca: impl FnMut(&[String]) -> Result<String>,
+) -> Result<Option<crate::status::OrcaSession>> {
+    let reply = orca_reply(orca(&strings(&["worktree", "ps", "--json"])))
+        .map_err(|e| format!("Orca worktree ps: {e}"))?;
+    let live = crate::status::orca_live_sessions(&reply)
+        .ok_or("Orca worktree ps: its reply doesn't say which sessions are live")?;
+    let mut here = (live.into_iter()).filter(|pane| {
+        pane.kind == kind && (anywhere || Path::new(&pane.workspace).starts_with(folder))
+    });
+    let first = here.next();
+    match here.next() {
+        Some(_) => Err(format!(
+            "Orca: more than one {kind} session in {folder}; choose its session in 3 Agents"
+        )
+        .into()),
+        None => Ok(first),
+    }
+}
+/// The terminal of the Orca agent `kind` in `folder`, started when there is none.
+fn orca_start(kind: &str, folder: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    let mut turn = Some(start_turn(cancelled)?);
+    orca_reach(
+        kind,
+        folder,
+        |args| command(&orca_program()?, args, &cancelled),
+        || {
+            turn.take(); // launched: the next agent may start while this one settles
+            wait(AGENT_START, cancelled)
+        },
+    )
+}
 /// Make sure the agent runs in its host and say where to send to.
 /// `to`: what for; a host that can't do that refuses here, before anything starts.
 fn reach_agent(
@@ -3535,20 +3794,9 @@ fn reach_agent(
                 })
                 .map(Reached::Orca);
             }
-            let folder = config.agent_directory(agent)?.ok_or_else(|| {
-                format!("Orca agent {agent_name} needs a folder; set one in Settings or Agents")
-            })?;
-            let mut turn = Some(start_turn(cancelled)?);
-            orca_reach(
-                &agent.launch,
-                &folder,
-                |args| command(&orca_program()?, args, &cancelled),
-                || {
-                    turn.take(); // launched: the next agent may start while this one settles
-                    wait(AGENT_START, cancelled)
-                },
-            )
-            .map(Reached::Orca)
+            let folder =
+                (config.agent_directory(agent)?).ok_or_else(|| orca_needs_folder(agent_name))?;
+            orca_start(&agent.launch, &folder, cancelled).map(Reached::Orca)
         }
         crate::mappings::Host::Rex => {
             let mut turn = Some(start_turn(cancelled)?);
@@ -4271,6 +4519,10 @@ struct Job {
     epoch: u64,
     /// v7.9 ticket 298: `Dispatcher::drop_queued`'s count when it was queued.
     queued: u64,
+    /// v9 ticket 182: `Dispatcher::drop_queued_here`'s count when it was queued.
+    queued_here: u64,
+    /// v9 ticket 182: when it was pressed.
+    pressed: Instant,
     /// The sequence's re-press key, held in `sequences` while queued or running.
     key: Option<String>,
     /// v7.9 ticket 156: Go to's own job, not a pad's (`submit_own`); ticket 320: its id.
@@ -4379,6 +4631,8 @@ struct Worker {
     epoch: Arc<AtomicU64>,
     addressed: Arc<AtomicU64>,
     queued: Arc<AtomicU64>,
+    /// v9 ticket 182: as `queued`, for the jobs that act on whatever is in front.
+    queued_here: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     busy: Arc<AtomicUsize>,
     flow: Arc<std::sync::Mutex<Option<u64>>>,
@@ -4453,6 +4707,7 @@ impl Worker {
     fn spawn(&self, receiver: mpsc::Receiver<Job>, lane: bool) -> thread::JoinHandle<()> {
         let w = self.clone();
         thread::spawn(move || {
+            let mut last = None; // the action that ran last
             while !w.stop.load(Ordering::Acquire) {
                 let job = match receiver.recv_timeout(Duration::from_millis(20)) {
                     Ok(j) => j,
@@ -4462,7 +4717,14 @@ impl Worker {
                 let cancelled =
                     || w.stop.load(Ordering::Acquire) || w.overtook(&job.action, job.epoch);
                 // Dropped (ticket 298) or cancelled while waiting its turn: it never runs.
-                let dropped = || cancelled() || w.queued.load(Ordering::Acquire) != job.queued;
+                let dropped_here = || {
+                    !addressed(&job.action)
+                        && w.queued_here.load(Ordering::Acquire) != job.queued_here
+                };
+                let dropped = || {
+                    cancelled() || w.queued.load(Ordering::Acquire) != job.queued || dropped_here()
+                };
+                SHOWS_ONLY.set(job.own.is_some());
                 DELIVERED.take();
                 STARTED.set((job.place, w.held.clone()));
                 let popup_cancelled = || {
@@ -4471,9 +4733,21 @@ impl Worker {
                 };
                 let mut showing = false;
                 let mut began = None;
-                let result = if dropped() || !w.wait_turn(&job, lane, &dropped) {
-                    None
+                // v9 ticket 182: pressed again while its app or agent was starting: ignored.
+                let again = job.own.is_none() && pressed_while_starting(&job.action, job.pressed);
+                let result = if again || dropped() || !w.wait_turn(&job, lane, &dropped) {
+                    // Said, unless it is what brought the app forward, pressed twice.
+                    let said = (again || dropped_here())
+                        && job.own.is_none()
+                        && last.as_ref() != Some(&job.action);
+                    said.then(|| {
+                        Err(
+                            "not sent: pressed while an app was coming to the front; press again"
+                                .into(),
+                        )
+                    })
                 } else {
+                    last = Some(job.action.clone());
                     w.busy.fetch_add(1, Ordering::AcqRel);
                     began = Some(std::time::SystemTime::now());
                     if job.action.flow() {
@@ -4638,6 +4912,7 @@ impl Dispatcher {
             epoch: epoch.clone(),
             addressed: Arc::default(),
             queued: Arc::default(),
+            queued_here: Arc::default(),
             stop: Arc::default(),
             busy: Arc::default(),
             flow: Arc::default(),
@@ -4790,6 +5065,8 @@ impl Dispatcher {
                 node,
                 epoch: self.epoch.load(Ordering::Acquire),
                 queued: self.queued.load(Ordering::Acquire),
+                queued_here: self.work.queued_here.load(Ordering::Acquire),
+                pressed: Instant::now(),
                 key: sequence.clone(),
                 own: id,
                 place,
@@ -4857,6 +5134,11 @@ impl Dispatcher {
     /// The foreground changed. The agent a named prompt targets is independent of focus.
     pub fn cancel_for_focus(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    /// v9 ticket 182: an app is coming to the front: drop the jobs not yet started that act on
+    /// whatever is there. A prompt to an agent doesn't, so it still goes out.
+    pub fn drop_queued_here(&self) {
+        self.work.queued_here.fetch_add(1, Ordering::AcqRel);
     }
     /// v7.9 ticket 298: drop the jobs not yet started; the running one finishes and reports.
     pub fn drop_queued(&self) {
@@ -4939,6 +5221,10 @@ fn perform(
                         Ok(())
                     }
                 },
+                // v9 ticket 182: herdr only started now: the command its next steps need wasn't sent.
+                Step::Do(Action::HerdrWindow(word)) => herdr_window(word, cancelled, tap)?
+                    .map(|said| behind = crate::front::notice_in(&said).map(str::to_owned))
+                    .map_err(Into::into),
                 Step::Do(action) => perform(action, None, cancelled, tap).map(|said| {
                     if action.moves_front() || said.contains(TERMINAL_OPENED) {
                         behind = crate::front::notice_in(&said).map(str::to_owned);
@@ -5054,12 +5340,12 @@ fn perform(
             ))
         }
         Action::Command { window, dir, line } => run_command(window, dir, line),
-        Action::Application(path) => launch(path, &cancelled),
+        Action::Application(path) => launch_noted(path, cancelled),
         Action::AppToggle { path, close } => app_toggle(
             path,
             *close,
             |args| command(BUS, args, &cancelled),
-            || launch(path, &cancelled),
+            || launch_noted(path, cancelled),
         ),
         Action::Flow => {
             let (node, confirmed) = flow_keyboard.ok_or("keyboard has not been registered")?;
@@ -5070,7 +5356,7 @@ fn perform(
             path,
             false,
             |args| command(BUS, args, &cancelled),
-            || launch(path, &cancelled),
+            || launch_noted(path, cancelled),
         ),
         Action::AppQuit(path) => app_quit(path, |args| command(BUS, args, &cancelled)),
         Action::T3(command) => {
@@ -5085,17 +5371,17 @@ fn perform(
         // v9 ticket 181: a new terminal shows it, in front by itself; held keys go first.
         Action::RexAttach(name) => {
             tap(Vec::new()).map_err(|e| format!("letting go of held keys: {e}"))?;
-            crate::rex::go_to(name, cancelled)
+            let is = |a: &crate::mappings::Agent| crate::rex::is(a.host) && a.name == *name;
+            go_or_start(action, crate::rex::NOT_RUNNING, is, cancelled, &|| {
+                crate::rex::go_to(name, cancelled)
+            })
         }
         Action::CloseAgent { agent, finished } => {
             crate::closing::close(agent, *finished, cancelled)
         }
         Action::SettleAgent { agent } => crate::t3::settle(agent, cancelled),
         Action::HerdrWindow(word) => {
-            let ids = crate::front::installed_ids(HERDR);
-            with_front(HERDR, &ids, cancelled, tap, || {
-                crate::herdr::window(word, cancelled)
-            })
+            herdr_window(word, cancelled, tap).map(|sent| sent.unwrap_or_else(|why| why))
         }
         Action::NewChat {
             app: ChatApp::Codex,
@@ -5120,7 +5406,10 @@ fn perform(
             let ids = crate::front::installed_ids(HERDR);
             with_front(HERDR, &ids, cancelled, tap, || {
                 if crate::herdr::core() {
-                    return crate::herdr::go_to(name, cancelled);
+                    let is = |a: &crate::mappings::Agent| a.host.backend().named && a.name == *name;
+                    return go_or_start(action, crate::herdr::NOT_RUNNING, is, cancelled, &|| {
+                        crate::herdr::go_to(name, cancelled)
+                    });
                 }
                 command(
                     "herdr",
@@ -5144,7 +5433,38 @@ fn perform(
                 let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
                 let (kind, folder, session) = jump_target(&config, agent, folder)?;
                 let Some(session) = session else {
-                    return orca_jump(&kind, &folder, None, orca);
+                    let stopped = no_orca_terminal(&kind, &folder);
+                    match orca_jump(&kind, &folder, None, &mut orca) {
+                        Err(e) if e.to_string() == stopped => {}
+                        said => return said,
+                    }
+                    // v9 ticket 182: not running: started as a prompt to it does, then shown.
+                    // It may run in a folder inside its own, or anywhere when it names none.
+                    let named = agent.strip_prefix('@');
+                    let named = named.and_then(|n| config.agents.iter().find(|a| a.name == n));
+                    let anywhere = named.is_some_and(|a| a.project.is_none());
+                    let said = match orca_running(&kind, &folder, anywhere, &mut orca)? {
+                        Some(pane) => {
+                            let list = orca_reply(orca(&strings(&["terminal", "list", "--json"])))?;
+                            let list = serde_json::from_str(&list)?;
+                            let at = &pane.workspace;
+                            let handle = orca_terminal_handle(&list, &kind, at, Some(&pane.pane))?;
+                            orca(&strings(&["terminal", "switch", "--terminal", &handle]))?;
+                            format!("Orca: switched to {kind} in {at}")
+                        }
+                        None => {
+                            if let Some(agent) = named
+                                && config.agent_directory(agent)?.is_none()
+                            {
+                                return Err(orca_needs_folder(&agent.name).into());
+                            }
+                            let _starting = Starting::new(action.encode());
+                            let handle = orca_start(&kind, &folder, cancelled)?;
+                            orca(&strings(&["terminal", "switch", "--terminal", &handle]))?;
+                            format!("Orca: started {kind} in {folder}")
+                        }
+                    };
+                    return Ok(said);
                 };
                 let handle = orca_chosen(&kind, &session, &mut orca)?;
                 orca(&strings(&["terminal", "switch", "--terminal", &handle]))?;
@@ -5164,7 +5484,20 @@ fn perform(
                 let front = bring_forward(TMUX_TERMINAL, &[app], cancelled, tap)?;
                 Ok(front.notice(TMUX_TERMINAL))
             };
-            tmux_jump(window, &mut tmux_status, &mut open_terminal, &mut front)
+            let mut starting = None;
+            let mut start = || {
+                starting = Some(Starting::new(action.encode()));
+                let is =
+                    |a: &crate::mappings::Agent| a.host.backend().windows && a.window == *window;
+                Ok(start_stopped(is, cancelled)?.is_some())
+            };
+            tmux_jump(
+                window,
+                &mut tmux_status,
+                &mut open_terminal,
+                &mut front,
+                &mut start,
+            )
         }
         Action::Shortcut => Err("shortcut belongs to keyboard output".into()),
         Action::Nothing => Ok(String::new()), // v7 ticket 111: a silenced default
@@ -5276,7 +5609,7 @@ pub const ACTION_FORMS: [(&str, &str); 37] = [
     ("nothing", "Silence a control"),
     (
         "orca-keys:keys:Ctrl+K<US>wait:200",
-        "Press keys inside Orca IDE only while it is focused",
+        "Bring Orca IDE to the front and press keys there; closed, it is only opened",
     ),
     (
         "choice:prompt:a:@ctrl-v:paste<US>prompt:b:@ctrl-v:paste",
@@ -5355,12 +5688,12 @@ pub const ACTION_FORMS: [(&str, &str); 37] = [
     ),
     (
         "t3:chat.new",
-        "Run a T3 Code command only while T3 Code is focused",
+        "Bring T3 Code to the front and run one of its commands; closed, it is only opened",
     ),
     ("herdr-focus:claude", "Focus a herdr agent"),
     (
         "herdr:agent.next",
-        "Show the next agent in herdr's open window (also `agent.prev`, `tab.new` and `sidebar`)",
+        "Show the next agent in herdr's window (also `agent.prev`, `tab.new` and `sidebar`); closed, it is only opened",
     ),
     (
         "new-chat:codex:review:${PROJECT_DIR}",
@@ -5372,7 +5705,7 @@ pub const ACTION_FORMS: [(&str, &str); 37] = [
     ),
     (
         "rex-attach:claude",
-        "Open an agent that lives in Rex in a terminal, with `zrex`; it never starts the agent",
+        "Open an agent that lives in Rex in a terminal, with `zrex`; one that isn't running is started first",
     ),
     (
         "tmux-jump:claude",
@@ -5615,6 +5948,7 @@ mod tests {
                     calls.borrow_mut().push("front".into());
                     Ok((clients == "/dev/pts/9").then(|| "not brought forward".into()))
                 },
+                &mut || Ok(false), // no agent of 3 Agents has this window
             );
             (
                 result.map_err(|e| e.to_string()),
@@ -5623,19 +5957,19 @@ mod tests {
             )
         };
         let (result, calls, opened) = run(true, true, "");
-        assert_eq!(calls[3], "select-window -t @5");
+        assert_eq!(calls[2], "select-window -t @5");
         assert!(!calls.contains(&"front".to_string()), "{calls:?}");
         assert!(result.unwrap().contains("terminal opened") && opened == 1);
         let (result, calls, opened) = run(true, true, "/dev/pts/3");
         assert_eq!((result.unwrap(), opened), ("tmux: went to api".into(), 0));
-        assert_eq!(calls[3..], ["front", "select-window -t @5"]);
+        assert_eq!(calls[2..], ["front", "select-window -t @5"]);
         let (result, _, _) = run(true, true, "/dev/pts/9");
         assert_eq!(result.unwrap(), "tmux: went to api; not brought forward");
         assert_eq!(
             run(true, false, "").0.unwrap_err(),
             "tmux: agent api isn't running"
         );
-        let (result, calls, _) = run(false, true, "");
+        let (result, calls, _) = run(false, false, "");
         assert!(result.unwrap_err().contains("isn't running") && calls.len() == 1);
     }
 
@@ -6262,12 +6596,6 @@ mod tests {
                 "its window didn't take focus); nothing sent",
             ),
             (
-                "none",
-                nightly,
-                nightly,
-                "T3 Code has no open window); nothing sent",
-            ),
-            (
                 "missing",
                 nightly,
                 nightly,
@@ -6707,6 +7035,453 @@ mod tests {
         let ids = ["dev.herdr.Herdr.desktop".to_owned()];
         let said = with_front(HERDR, &ids, &|| false, &|_| Ok(()), || Ok(opened.clone()));
         assert_eq!(said.unwrap(), opened);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 182: every app closed: its window opens once `gio launch` ran, if `opens`.
+    fn closed_apps(root: &Path, id: &str, opens: bool) {
+        let r = root.display();
+        for gone in ["open", "restored"] {
+            let _ = fs::remove_file(root.join(gone));
+        }
+        fs::write(
+            root.join("bin/gdbus"),
+            format!(
+                "case \"$*\" in \
+                 *State*) if [ -e '{r}/open' ]; then echo \"('background',)\"; else echo \"('none',)\"; fi;; \
+                 *Apply*) touch '{r}/restored'; echo Windows.Apply >> '{r}/order.log'; echo '(uint32 1,)';; \
+                 *Focused*) if [ -e '{r}/restored' ]; then echo \"('{id}',)\"; else echo \"('',)\"; fi;; esac"
+            ),
+        )
+        .unwrap();
+        let open = match opens {
+            true => format!("touch '{r}/open'"),
+            false => ":".into(),
+        };
+        fs::write(
+            root.join("bin/gio"),
+            format!(
+                "case \"$1\" in mime) echo 'Default: chatgpt.desktop';; \
+                 launch) echo \"gio launch ${{2##*/}}\" >> '{r}/order.log'; {open};; \
+                 *) echo \"gio $1 ${{2%%:*}}\" >> '{r}/order.log';; esac"
+            ),
+        )
+        .unwrap();
+        stand_in_entry(root, "chatgpt.desktop");
+        // Orca answers "not ready" once.
+        fs::write(
+            root.join("bin/orca"),
+            format!(
+                "echo \"orca $1 $2\" >> '{r}/order.log'; case \"$*\" in *list*) cat '{r}/orca.json';; \
+                 status*) if [ -e '{r}/asked' ]; then state=ready; else state=starting; touch '{r}/asked'; fi; \
+                 echo \"{{\\\"result\\\":{{\\\"runtime\\\":{{\\\"state\\\":\\\"$state\\\"}}}}}}\";; esac"
+            ),
+        )
+        .unwrap();
+        let _ = fs::remove_file(root.join("asked"));
+    }
+
+    /// v9 ticket 182: closed, each app is started once by its desktop entry, waited for until it
+    /// is in front and answers, and only then asked; the notice says it was started.
+    #[test]
+    fn a_closed_app_is_started_once_and_waited_for_before_its_go_to() {
+        let (root, stand_in) = stand_in_apps("start-app");
+        for (action, id, runs) in go_tos(&root) {
+            if matches!(action, Action::TmuxJump(_)) {
+                continue; // a terminal: opened, not started
+            }
+            closed_apps(&root, id, true);
+            let (said, taps, calls) = pressed(&root, &action);
+            let said = said.unwrap_or_else(|e| panic!("{action:?}: {e}"));
+            assert!(said.starts_with("Started "), "{action:?}: {said}");
+            let mut order = vec![format!("gio launch {id}"), "Windows.Apply".into()];
+            if matches!(action, Action::OrcaJump { .. }) {
+                order.extend(["orca status --json", "orca status --json"].map(str::to_owned));
+            }
+            order.extend(runs.iter().map(|run| run.to_string()));
+            assert_eq!(calls, order, "{action:?}");
+            assert!(taps.iter().all(Vec::is_empty), "{action:?}: {taps:?}");
+        }
+        // Its thread can't be started without a prompt: T3 Code opens, and it says so.
+        closed_apps(&root, "com.t3tools.T3Code.desktop", true);
+        let (said, _, calls) = pressed(&root, &Action::T3Thread("none-yet".into()));
+        let said = said.unwrap_err();
+        assert!(
+            said.starts_with("Started T3 Code; no T3 Code thread yet"),
+            "{said}"
+        );
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 182: next, previous, new and sidebar only open an app that was closed; a
+    /// sequence stops there, so its keys go nowhere.
+    #[test]
+    fn an_app_just_started_gets_no_command() {
+        let (root, stand_in) = stand_in_apps("start-no-command");
+        fs::write(
+            t3_key_file().unwrap(),
+            r#"[{"key":"mod+n","command":"chat.new"}]"#,
+        )
+        .unwrap();
+        let keys = Step::Keys(vec!["Ctrl".into(), "J".into()]);
+        for (action, app, id) in [
+            (
+                Action::T3("chat.new".into()),
+                "T3 Code",
+                "com.t3tools.T3Code.desktop",
+            ),
+            (
+                Action::OrcaKeys(vec![keys.clone()]),
+                "Orca",
+                "orca-ide.desktop",
+            ),
+            (
+                Action::HerdrWindow("agent.next".into()),
+                "herdr",
+                "dev.herdr.Herdr.desktop",
+            ),
+            (
+                Action::HerdrWindow("sidebar".into()),
+                "herdr",
+                "dev.herdr.Herdr.desktop",
+            ),
+        ] {
+            let says = format!("Started {app}, it wasn't running; press again for its command");
+            closed_apps(&root, id, true);
+            let (said, taps, calls) = pressed(&root, &action);
+            assert_eq!(said.unwrap(), says);
+            assert_eq!(calls, [format!("gio launch {id}"), "Windows.Apply".into()]);
+            assert!(taps.iter().all(Vec::is_empty), "{action:?}: {taps:?}");
+            closed_apps(&root, id, true);
+            let steps = vec![Step::Do(action.clone()), keys.clone()];
+            let (said, taps, _) = pressed(&root, &Action::Sequence(steps));
+            let said = said.unwrap_err();
+            assert!(
+                said.starts_with("step 1 (") && said.ends_with(&says),
+                "{said}"
+            );
+            assert!(taps.iter().all(Vec::is_empty), "{action:?}: {taps:?}");
+        }
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 182: an app that never opens or never answers, that isn't installed, that
+    /// refuses to start, or a press that is cancelled: nothing is sent and the stage is named.
+    #[test]
+    fn an_app_that_doesnt_start_is_sent_nothing_and_named() {
+        let (root, stand_in) = stand_in_apps("start-fails");
+        let orca = "orca-ide.desktop";
+        let jump = go_tos(&root)[0].0.clone();
+        closed_apps(&root, orca, false);
+        let (said, _, calls) = pressed(&root, &jump);
+        let said = said.unwrap_err();
+        assert!(
+            said.starts_with("start Orca: its window didn't open within")
+                && said.ends_with("nothing sent"),
+            "{said}"
+        );
+        assert_eq!(calls, ["gio launch orca-ide.desktop"]);
+
+        // It opens, but its command line never answers.
+        LAUNCHED.take();
+        closed_apps(&root, orca, true);
+        let script = fs::read_to_string(root.join("bin/orca")).unwrap();
+        fs::write(
+            root.join("bin/orca"),
+            script.replace("state=ready", "state=starting"),
+        )
+        .unwrap();
+        let (said, _, calls) = pressed(&root, &jump);
+        let said = said.unwrap_err();
+        assert!(
+            said.starts_with("start Orca: it opened, but didn't answer"),
+            "{said}"
+        );
+        assert!(!calls.iter().any(|c| c.contains("terminal")), "{calls:?}");
+
+        // Cancelled once it was launched: nothing more, and the next press waits for that copy.
+        closed_apps(&root, orca, false);
+        let log = root.join("order.log");
+        let _ = fs::remove_file(&log);
+        let launched = || fs::read_to_string(&log).is_ok_and(|log| log.contains("launch"));
+        let said = perform(&jump, None, &launched, &|_| Ok(())).unwrap_err();
+        assert!(said.to_string().starts_with("start Orca: "), "{said}");
+        assert!(said.to_string().ends_with("nothing sent"), "{said}");
+        let (_, _, calls) = pressed(&root, &jump);
+        assert!(calls.is_empty(), "a second copy: {calls:?}");
+        // Its window was seen since: closed again, it is started again.
+        fs::write(root.join("open"), "").unwrap();
+        let _ = pressed(&root, &jump);
+        assert!(LAUNCHED.with_borrow(|at| at.is_empty()));
+        // Another button launched it a moment ago: no second copy.
+        closed_apps(&root, orca, false);
+        let entry = root.join("applications").join(orca);
+        let app = Action::Application(entry.to_str().unwrap().into());
+        assert!(pressed(&root, &app).0.is_ok());
+        let (_, _, calls) = pressed(&root, &jump);
+        assert!(calls.is_empty(), "a second copy: {calls:?}");
+        LAUNCHED.take();
+
+        // It opens with two windows: the go to still runs, and says so.
+        closed_apps(&root, orca, true);
+        let gdbus = fs::read_to_string(root.join("bin/gdbus")).unwrap();
+        fs::write(
+            root.join("bin/gdbus"),
+            gdbus.replace("uint32 1", "uint32 2"),
+        )
+        .unwrap();
+        let (said, _, calls) = pressed(&root, &jump);
+        let said = said.unwrap();
+        assert!(
+            said.starts_with("Started Orca; Orca: switched") && said.contains("2 windows"),
+            "{said}"
+        );
+        assert_eq!(calls.last().unwrap(), "orca terminal switch");
+
+        // gio refuses: said at once.
+        closed_apps(&root, orca, true);
+        fs::write(root.join("bin/gio"), "exit 2").unwrap();
+        let (said, _, calls) = pressed(&root, &jump);
+        let said = said.unwrap_err();
+        assert!(
+            said.starts_with("start Orca: launcher failed to start"),
+            "{said}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+
+        // Not installed.
+        fs::remove_dir_all(root.join("applications")).unwrap();
+        closed_apps(&root, orca, true);
+        let keys = Action::OrcaKeys(vec![Step::Keys(vec!["Ctrl".into(), "J".into()])]);
+        let (said, taps, calls) = pressed(&root, &keys);
+        assert_eq!(
+            said.unwrap(),
+            "Orca wasn't brought to the front (no desktop entry for Orca was found); nothing sent"
+        );
+        assert!(
+            calls.is_empty() && taps.iter().all(Vec::is_empty),
+            "{calls:?}"
+        );
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 182: three quick presses, as pads queue them, start one app and one only; a
+    /// press after it is open runs.
+    #[test]
+    fn quick_presses_while_an_app_starts_open_one_copy() {
+        let (root, stand_in) = stand_in_apps("start-once");
+        let id = "com.t3tools.T3Code.desktop";
+        fs::write(
+            t3_key_file().unwrap(),
+            r#"[{"key":"mod+n","command":"chat.new"}]"#,
+        )
+        .unwrap();
+        closed_apps(&root, id, true);
+        let there = root.clone();
+        let taps = Arc::new(std::sync::Mutex::new(0));
+        let tapped = taps.clone();
+        let dispatcher = Dispatcher::with(move |action, _, cancelled| {
+            let _there = crate::StandIn::set(&there);
+            perform(action, None, cancelled, &|keys| {
+                *tapped.lock().unwrap() += usize::from(!keys.is_empty());
+                Ok(())
+            })
+        });
+        let next = Action::T3("chat.new".into());
+        let notice = || {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some((_, _, said, _)) = dispatcher.notice() {
+                    return said;
+                }
+                assert!(Instant::now() < until, "no notice");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for _ in 0..3 {
+            dispatcher.submit(next.clone(), None).unwrap();
+        }
+        // Others for T3 Code: not sent, and said so.
+        let steps = vec![Step::Do(next.clone()), Step::Keys(vec!["Enter".into()])];
+        dispatcher.submit(Action::Sequence(steps), None).unwrap();
+        dispatcher
+            .submit(Action::T3Thread("api".into()), None)
+            .unwrap();
+        assert!(notice().starts_with("Started T3 Code"));
+        for _ in 0..2 {
+            assert!(notice().contains("not sent: pressed while"));
+        }
+        assert_eq!(*taps.lock().unwrap(), 0);
+        dispatcher.submit(next, None).unwrap();
+        assert_eq!(notice(), "T3 Code: chat.new (Ctrl+N)");
+        assert_eq!(*taps.lock().unwrap(), 1);
+        let calls = fs::read_to_string(root.join("order.log")).unwrap();
+        assert_eq!(calls.matches("gio launch").count(), 1, "{calls}");
+        drop(dispatcher);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 182: what was pressed while an app came to the front: what acts on the window
+    /// there is dropped and says so; a prompt to an agent still goes out.
+    #[test]
+    fn a_prompt_pressed_while_an_app_comes_forward_still_goes_out() {
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let dispatcher = Dispatcher::with(move |action, _, _| {
+            if matches!(action, Action::T3(_)) {
+                gate.lock().unwrap().recv().unwrap();
+            }
+            Ok("done".into())
+        });
+        let prompt = Action::Prompt {
+            file: "hello".into(),
+            target: Target::Agent("api".into()),
+            enter: true,
+        };
+        for action in [
+            Action::T3("chat.new".into()),
+            prompt.clone(),
+            Action::OutputMute,
+        ] {
+            dispatcher.submit(action, None).unwrap();
+        }
+        while !dispatcher.busy() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        dispatcher.drop_queued_here();
+        go.send(()).unwrap();
+        let mut said = Vec::new();
+        let until = Instant::now() + Duration::from_secs(5);
+        while said.len() < 3 && Instant::now() < until {
+            said.extend(dispatcher.notice().map(|(action, ok, ..)| (action, ok)));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(said.contains(&(prompt, true)), "{said:?}");
+        assert!(said.contains(&(Action::OutputMute, false)), "{said:?}");
+    }
+
+    /// v9 ticket 182: a jump to a stopped agent starts it once, as a prompt to it would, and
+    /// then shows it; one that runs is only shown.
+    #[test]
+    fn a_jump_starts_a_stopped_agent_once_and_then_shows_it() {
+        // Orca: no terminal of its kind in the folder until `agent launch`.
+        let (root, stand_in) = stand_in_apps("start-agent");
+        let r = root.display();
+        logged_extension(&root, "focused", "", "orca-ide.desktop");
+        fs::write(
+            root.join("bin/orca"),
+            format!(
+                "echo \"orca $1 $2\" >> '{r}/order.log'; case \"$*\" in \
+                 *'agent launch'*) touch '{r}/runs';; \
+                 *list*) if [ -e '{r}/runs' ]; then cat '{r}/orca.json'; else \
+                 echo '{{\"ok\":true,\"result\":{{\"terminals\":[]}}}}'; fi;; \
+                 *'worktree ps'*) cat '{r}/ps.json';; esac"
+            ),
+        )
+        .unwrap();
+        let ps = |workspaces: &[&str]| {
+            let trees = workspaces.iter().map(|at| {
+                serde_json::json!({"hostId": "local", "path": at, "repo": "app", "agents": [
+                    {"agentType": "claude", "paneKey": "tab:leaf", "state": "idle", "hasLivePty": true}]})
+            });
+            let ps = serde_json::json!({"ok": true, "result": {"hostScope": {"hostIds": ["local"]},
+                "worktrees": trees.collect::<Vec<_>>()}});
+            fs::write(root.join("ps.json"), ps.to_string()).unwrap();
+        };
+        let jump = go_tos(&root)[0].0.clone();
+        // Running in folders inside its own: never a second one.
+        ps(&["/work/app/one", "/work/app/two"]);
+        let (said, _, calls) = pressed(&root, &jump);
+        assert!(said.unwrap_err().contains("more than one claude session"));
+        assert!(!calls.iter().any(|c| c.contains("launch")), "{calls:?}");
+        // Named, without a folder: refused as a prompt to it is.
+        ps(&[]);
+        let path = crate::mappings::config_path().unwrap();
+        let mut config = crate::mappings::read_config(&path).unwrap();
+        let mut lost = crate::mappings::Agent::new("lost", "claude", "lost").unwrap();
+        lost.host = crate::mappings::Host::Orca;
+        config.agents = vec![lost];
+        crate::mappings::save_config(&path, &config).unwrap();
+        let (said, _, calls) = pressed(
+            &root,
+            &Action::OrcaJump {
+                agent: "@lost".into(),
+                folder: "/".into(),
+                pane: None,
+            },
+        );
+        assert!(said.unwrap_err().contains("needs a folder"));
+        assert!(!calls.iter().any(|c| c.contains("launch")), "{calls:?}");
+        // Another one in another folder isn't it.
+        ps(&["/elsewhere"]);
+        let launches =
+            |calls: &[String]| calls.iter().filter(|c| *c == "orca agent launch").count();
+        let (said, _, calls) = pressed(&root, &jump);
+        assert_eq!(said.unwrap(), "Orca: started claude in /work/app");
+        assert_eq!(launches(&calls), 1, "{calls:?}");
+        assert_eq!(calls.last().unwrap(), "orca terminal switch");
+        let (said, _, calls) = pressed(&root, &jump);
+        assert_eq!(said.unwrap(), "Orca: switched to claude in /work/app");
+        assert_eq!(launches(&calls), 0, "{calls:?}");
+
+        // tmux: no window of its name until it is started.
+        fs::write(
+            root.join("bin/tmux"),
+            format!(
+                "echo \"tmux $1\" >> '{r}/order.log'; case \"$1\" in \
+                 has-session) [ -e '{r}/window' ];; \
+                 new-session) touch '{r}/window'; echo @7;; \
+                 list-windows) [ -e '{r}/window' ] && printf '@7\\tclaude\\n';; \
+                 list-clients) echo /dev/pts/3;; esac"
+            ),
+        )
+        .unwrap();
+        config.agents = vec![crate::mappings::Agent::new("cl", "claude", "claude").unwrap()];
+        crate::mappings::save_config(&path, &config).unwrap();
+        logged_extension(&root, "focused", "", "org.gnome.Ptyxis.desktop");
+        let jump = Action::TmuxJump("claude".into());
+        // Only to be shown while it waits for an answer: ended since, it isn't started.
+        SHOWS_ONLY.set(true);
+        let (said, _, calls) = pressed(&root, &jump);
+        assert_eq!(said.unwrap_err(), "tmux: agent claude isn't running");
+        assert!(!calls.iter().any(|c| c.contains("new-")), "{calls:?}");
+        SHOWS_ONLY.set(false);
+        let (said, _, calls) = pressed(&root, &jump);
+        assert_eq!(said.unwrap(), "tmux: started claude");
+        assert_eq!(calls.iter().filter(|c| *c == "tmux new-session").count(), 1);
+        assert_eq!(calls.last().unwrap(), "tmux select-window");
+        let (said, _, calls) = pressed(&root, &jump);
+        assert_eq!(said.unwrap(), "tmux: went to claude");
+        assert!(!calls.iter().any(|c| c.contains("new-")), "{calls:?}");
+        let (said, _, _) = pressed(&root, &Action::TmuxJump("other".into()));
+        assert_eq!(said.unwrap_err(), "tmux: agent other isn't running");
+
+        // Rex and herdr-core: go to, their one start, go to again.
+        for stopped in [crate::rex::NOT_RUNNING, crate::herdr::NOT_RUNNING] {
+            let went = std::cell::Cell::new(0);
+            let jump = Action::RexAttach("cl".into());
+            let _ = fs::remove_file(root.join("window"));
+            let said = go_or_start(&jump, stopped, |a| a.name == "cl", &|| false, &|| {
+                went.set(went.get() + 1);
+                match root.join("window").exists() {
+                    true => Ok("Opened cl".into()),
+                    false => Err(format!("cl: {stopped}").into()),
+                }
+            });
+            assert_eq!(said.unwrap(), "Started cl; Opened cl");
+            assert_eq!(went.get(), 2);
+            // Not one of 3 Agents, or another refusal: nothing is started.
+            for (named, why) in [(false, stopped), (true, "it can't be read")] {
+                let said = go_or_start(&jump, stopped, |_| named, &|| false, &|| Err(why.into()));
+                assert_eq!(said.unwrap_err().to_string(), why);
+            }
+        }
         drop(stand_in);
         fs::remove_dir_all(root).unwrap();
     }

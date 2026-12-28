@@ -432,10 +432,7 @@ pub fn seen(agent: &str) -> Option<Seen> {
         std::thread::spawn(move || {
             let seen = match shown(&id, "0", &mut |args| run(args, SHOW_LIMIT, &|| false)) {
                 Ok(thread) => Seen::Thread(Box::new(thread)),
-                Err(e)
-                    if e.to_string().contains("No running T3 Code server")
-                        || e.to_string() == GONE =>
-                {
+                Err(e) if e.to_string().contains(NO_SERVER) || e.to_string() == GONE => {
                     Seen::NotRunning
                 }
                 Err(_) => Seen::Unknown,
@@ -445,6 +442,15 @@ pub fn seen(agent: &str) -> Option<Seen> {
         });
     }
     last?.1
+}
+const NO_SERVER: &str = "No running T3 Code server";
+/// v9 ticket 182: T3 Code's server takes commands: asked for a thread there can't be.
+pub(crate) fn answers(cancelled: &dyn Fn() -> bool) -> bool {
+    !run(&show("none", "0"), SHOW_LIMIT, cancelled).is_err_and(|e| {
+        [NO_SERVER, "timed out"]
+            .iter()
+            .any(|w| e.to_string().contains(w))
+    })
 }
 /// Asks T3 Code's app to open the agent's own thread, by the link T3 gives for it now. On a
 /// worker: it waits for `t3` and `gio`.

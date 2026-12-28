@@ -2,14 +2,15 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyte"]
 # ///
-"""v9 tickets 137 and 181: the real binary brings T3 Code to the front, then sends its button's key.
+"""v9 tickets 137, 181 and 182: the real binary brings T3 Code to the front, then sends its button's key.
 Run: uv run scripts/emulate/check-t3-front.py (VIBECONSOLE_BINARY=… for the installed build)
 
 Checks, in drive.py's sandbox (--emulated, bwrap; the Xbox emulator; keys go to output.log): Y runs
 T3 Code's chat.new, bound to Ctrl+N in the sandbox's own T3 key file. The window extension (gdbus)
 is answered from answers.tsv. Minimized or behind: State, then Apply restore, then Focused, then the
-key. In front: Apply count instead. Two windows, focus that never comes, no window, an unreadable
-answer and no extension send nothing, and the screen says why.
+key. In front: Apply count instead. Two windows, focus that never comes and an unreadable answer
+send nothing, and the screen says why. Closed: three quick presses launch its entry once, no key is
+sent, and the next press sends it; one that never opens is given up after 20 seconds.
 """
 import json
 from pathlib import Path
@@ -54,7 +55,6 @@ def main():
                 ("minimized", 1, front, None), ("background", 1, front, None), ("focused", 1, front, None),
                 ("focused", 2, front, WHY + "it has 2 windows"),
                 ("background", 1, f"('{EDITOR}',)", WHY + "its window didn't take focus"),
-                ("none", 0, "('',)", WHY + "T3 Code has no open window"),
                 ("minimized", 1, "garbage", WHY + "focused app unavailable")]:
             answer(state, windows, focused)
             time.sleep(1)  # the status refresh sees the new app too
@@ -64,6 +64,41 @@ def main():
             assert bool(sent) == (says is None), f"{state} {focused}: sent {sent}"
             assert says or {"key KEY_LEFTCTRL down", "key KEY_N down"} <= set(sent), sent
             print(f"ok: {state}, {windows} window(s), {focused}: {says or 'Ctrl+N sent'}")
+
+        def launches():
+            return [c for c in map(json.loads, d.recorded("tools.log")) if c[-2:] == ["launch", str(entry)]]
+
+        def quick():
+            for _ in range(3):
+                d.xbox.tap("Y")
+
+        answer("none", 0, "('',)")
+        time.sleep(1)
+        mark = d.mark()
+
+        def closed():
+            quick()
+            deadline = time.monotonic() + 5
+            while not launches():
+                assert time.monotonic() < deadline, d.recorded("tools.log")
+                time.sleep(0.05)
+            time.sleep(1)
+            answer("background", 1, front)
+
+        sent = d.keys_during(closed, 3)
+        d.wait("Started T3 Code, it wasn't running", 5, since=mark)
+        assert not sent and len(launches()) == 1, (sent, launches())
+        print("ok: closed: three quick presses started it once and sent no key")
+        sent = d.keys_during(lambda: d.xbox.tap("Y"), 2)
+        assert {"key KEY_LEFTCTRL down", "key KEY_N down"} <= set(sent), sent
+        print("ok: pressed again: Ctrl+N sent")
+        answer("none", 0, "('',)")
+        time.sleep(1)
+        mark = d.mark()
+        sent = d.keys_during(lambda: d.xbox.tap("Y"), 2)
+        d.wait("its window didn't open within 20 seconds; nothing sent", 25, since=mark)
+        assert not sent and len(launches()) == 2, (sent, launches())
+        print("ok: it never opened: given up after 20 seconds, no key")
 
 
 if __name__ == "__main__":

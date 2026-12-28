@@ -11,7 +11,8 @@ the agent's mark). The agent is one with no hook of ours (`aider`, v9 ticket 25)
 state comes from Rex. A pad's prompt starts the agent once, then goes to it; a terminal
 that isn't the agent's gets no prompt (the shell of a restart: check-rex-real.py). 1 Live shows each state the event stream
 gives; Enter there opens exactly its terminal with zrex. A second pad (v9 ticket 166) opens that terminal
-too, once for two quick presses, and nothing when the program can't be read or isn't the agent. 3 Agents reads its screen and closes it.
+too, once for two quick presses, and nothing when the program can't be read; one that isn't running
+(v9 ticket 182) it starts once and then shows. 3 Agents reads its screen and closes it.
 """
 import json
 import os
@@ -100,39 +101,51 @@ def check(d, pid):
     answer(unread)
     d.wait("RUNNING", 20)
     time.sleep(1)
-    for process, why in [(unread, "tee: the program in Rex's session"), (other, "tee: it isn't running in Rex")]:
-        answer(process)
-        mark = d.mark()
-        d.akai.pad(2)
-        d.wait(why, 8, since=mark)
+    answer(unread)
+    mark = d.mark()
+    d.akai.pad(2)
+    d.wait("tee: the program in Rex's session", 8, since=mark)
     assert not opened() and not did(NEW), d.recorded("tools.log")
     print("ok: the jump pad opened nothing and started nothing, and said why")
+    answer(other)
+    mark = d.mark()
+    for _ in range(3):
+        d.akai.pad(2, hold=0.01)
+    deadline = time.monotonic() + 8
+    while not did(NEW):
+        assert time.monotonic() < deadline, d.recorded("tools.log")
+        time.sleep(0.05)
+    answer(ours)
+    d.wait("Started tee; Opened tee in a terminal", 12, since=mark)
+    time.sleep(1.5)
+    assert len(did(NEW)) == 1 and opened() == [ZREX], d.recorded("tools.log")
+    print("ok: three quick presses of the jump pad started the stopped agent once, then opened it once")
     answer(ours)
     mark = d.mark()
     d.akai.pad(2, hold=0.01)
     d.akai.pad(2, hold=0.01)
     d.wait("Opened tee in a terminal", 8, since=mark)
     time.sleep(1.5)  # a second one would open by now
-    assert opened() == [ZREX], opened()
-    assert not did(NEW), d.recorded("tools.log")
+    assert opened() == [ZREX] * 2, opened()
+    assert len(did(NEW)) == 1, d.recorded("tools.log")
     print("ok: two quick presses of the jump pad opened", " ".join(ZREX), "once")
     answer(unread)
     mark = d.mark()
     d.akai.pad(1)
     d.wait("can't be read", 8, since=mark)
-    assert not did(NEW) and not did(SEND), d.recorded("tools.log")
+    assert len(did(NEW)) == 1 and not did(SEND), d.recorded("tools.log")
     print("ok: a program that can't be read got no prompt, and nothing was started")
     answer(other)
     mark = d.mark()
     d.akai.pad(1)
     d.wait("aider --model opus ended at once", 12, since=mark)
-    assert did(NEW) and not did(SEND), d.recorded("tools.log")
+    assert len(did(NEW)) == 2 and not did(SEND), d.recorded("tools.log")
     print("ok: a terminal that isn't the agent's got no prompt; the agent was started")
     answer(ours)
     mark = d.mark()
     d.akai.pad(1)
     d.wait("sent to tee in Rex", 8, since=mark)
-    assert len(did(NEW)) == 1 and len(did(SEND)) == 1, d.recorded("tools.log")
+    assert len(did(NEW)) == 2 and len(did(SEND)) == 1, d.recorded("tools.log")
     print("ok: a running agent got the prompt, and wasn't started again")
     d.type("1")
     for change, word in [(record("working", msg="Reading"), "WORKING"),
@@ -149,7 +162,7 @@ def check(d, pid):
     d.type("\r")
     d.pick("Go to it")  # v9 ticket 24: Enter offers what to do
     d.wait("Opened tee in a terminal", 8, since=mark)
-    assert opened() == [ZREX, ZREX], opened()
+    assert opened() == [ZREX] * 3, opened()
     print("ok: opened", " ".join(ZREX))
     d.type("3")
     d.pick("tee")

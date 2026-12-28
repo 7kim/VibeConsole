@@ -6,7 +6,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `sequence:keys:Ctrl+T<US>wait:500<US>keys:Ctrl+L`: Run steps in order: keys, waits, prompts, commands
 - `saved-sequence:name`: Run a saved prompt sequence by name
 - `nothing`: Silence a control
-- `orca-keys:keys:Ctrl+K<US>wait:200`: Press keys inside Orca IDE only while it is focused
+- `orca-keys:keys:Ctrl+K<US>wait:200`: Bring Orca IDE to the front and press keys there; closed, it is only opened
 - `choice:prompt:a:@ctrl-v:paste<US>prompt:b:@ctrl-v:paste`: A knob that picks one of 2-16 prompts
 - `value:2:0:100:/tmp/value`: A knob that writes a number between min and max to a file
 - `prompt:review:@ctrl-v:paste`: Paste (or send with Enter) a saved prompt into an agent or the focused window
@@ -28,12 +28,12 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `answer`: Answer the waiting agent: the Xbox controller answers the tmux, Orca, Rex or herdr agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only; pressed again it goes on to the next, and one on the app server, T3 Code or the older herdr is opened there
 - `open-vibeconsole`: Open VibeConsole: from the login service, the terminal session in a visible terminal
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder
-- `t3:chat.new`: Run a T3 Code command only while T3 Code is focused
+- `t3:chat.new`: Bring T3 Code to the front and run one of its commands; closed, it is only opened
 - `herdr-focus:claude`: Focus a herdr agent
-- `herdr:agent.next`: Show the next agent in herdr's open window (also `agent.prev`, `tab.new` and `sidebar`)
+- `herdr:agent.next`: Show the next agent in herdr's window (also `agent.prev`, `tab.new` and `sidebar`); closed, it is only opened
 - `new-chat:codex:review:${PROJECT_DIR}`: Open a new session in the Codex app (or `claude`: the Claude app) with a saved prompt filled in, in a folder (here the current project's); the user presses send
 - `codex-chat:0199a213-81c0-7800-8aa1-bbab2a035a53`: Open a chat of the Codex app again, by its ID
-- `rex-attach:claude`: Open an agent that lives in Rex in a terminal, with `zrex`; it never starts the agent
+- `rex-attach:claude`: Open an agent that lives in Rex in a terminal, with `zrex`; one that isn't running is started first
 - `tmux-jump:claude`: Bring a tmux agent's window to the front
 - `password:login`: Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config
 - `project:name`: Start a project from the Projects list: its Orca workspace, its agents and its Xbox program, and make it the current project

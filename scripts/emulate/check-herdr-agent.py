@@ -9,7 +9,8 @@ Checks, in drive.py's sandbox (--emulated, bwrap; `herdr-core`, `herdr-app` and 
 recorded, never run; the answers are the real 0.1.23's, from testdata/herdr-agent.json). A pad's prompt
 starts the agent once, then goes to it; the shell herdr brings back after a crash gets none. 1 Live shows
 each state the events give; Enter there shows its terminal in the app's window; a pad gives the window a
-command. 3 Agents reads its screen and closes it.
+command. A jump pad starts it when it is stopped, and shows it (v9 ticket 182). 3 Agents reads its screen and
+closes it.
 """
 import json
 from pathlib import Path
@@ -32,7 +33,7 @@ def pad(k, action):
 
 
 FILES = {"mappings.json": {"version": 11, "vars": [], "mappings": [pad(0, "prompt:hello:tee:enter"),
-                                                                  pad(1, "herdr:sidebar")],
+                                                                  pad(1, "herdr:sidebar"), pad(2, "herdr-focus:tee")],
                            "profiles": [], "lock": None, "favourites": [], "sequences": [], "step_sequences": []},
          "agents.json": {"version": 3, "default_agent": "Claude Code", "agent_model": "", "agent_installer": "auto",
                          "agent_dir": None, "agents": [{"name": "tee", "launch": "claude --model opus", "window": "tee",
@@ -91,6 +92,18 @@ def check(d):
     press(1, "sent to tee in herdr")
     assert len(did(NEW)) == 1 and len(did(SEND)) == 1, d.recorded("tools.log")
     print("ok: a running agent got the prompt, and wasn't started again")
+    answer("get_ended")
+    started, shown = len(did(NEW)), len(did(FOCUS))
+    mark = d.mark()
+    d.akai.pad(3)
+    deadline = time.monotonic() + 8
+    while len(did(NEW)) == started:
+        assert time.monotonic() < deadline, d.recorded("tools.log")
+        time.sleep(0.05)
+    answer("get")
+    d.wait("Started tee; herdr's window shows tee", 12, since=mark)
+    assert (len(did(NEW)), len(did(FOCUS))) == (started + 1, shown + 1), d.recorded("tools.log")
+    print("ok: the jump pad started the stopped agent once, then showed it in herdr's window")
     press(2, "Show or hide the sidebar")
     assert len(did(SIDEBAR)) == 1
     print("ok: a pad gave herdr's window a command")
@@ -108,7 +121,7 @@ def check(d):
     d.type("\r")
     d.pick("Go to it")  # v9 ticket 24: Enter offers what to do
     d.wait("window shows tee", 8, since=mark)
-    assert len(did(KEEP)) == len(did(FOCUS)) == 1
+    assert (len(did(KEEP)), len(did(FOCUS))) == (3, 2), d.recorded("tools.log")  # the jump pad's too
     print("ok: Go to asked herdr's window for its terminal")
     d.type("3")
     d.pick("tee")

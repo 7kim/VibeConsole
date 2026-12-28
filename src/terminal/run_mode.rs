@@ -485,9 +485,17 @@ impl Terminal {
     /// input dropped, as on a focus change, but the job itself goes on.
     pub(super) fn release_for_front(&mut self) -> Result<()> {
         if !self.dictation.pending() {
-            self.actions.drop_queued();
+            self.actions.drop_queued_here();
         }
         self.unjournaled(|ui| ui.let_go(true))
+    }
+    /// v9 ticket 182: this terminal gained or lost the focus; when a running job moves it, the
+    /// job goes on.
+    pub(super) fn release_for_own_focus(&mut self) -> Result<()> {
+        match vibeconsole_core::front::claimed() {
+            Some(_) => self.release_for_front(),
+            None => self.release_all(ModeCause::MenuButtons),
+        }
     }
     /// v9 ticket 181: the focus change a running job made: its profile applies, nothing of
     /// the job is cancelled (held keys were let go before it).

@@ -9,8 +9,8 @@
 //!
 //! Keys go only to a window seen in front. A desktop ID with no window, two apps' windows, two
 //! windows of the app or a focus that isn't confirmed: why, and no keys. Without the window
-//! extension, non-key actions and links still run, with a notice; starting a closed app is
-//! local v9 ticket 182's.
+//! extension, non-key actions and links still run, with a notice. An app with no window is
+//! started first (v9 ticket 182, `open_forward` in `actions.rs`).
 
 use crate::Result;
 use std::sync::{Mutex, PoisonError};
@@ -204,16 +204,27 @@ pub fn bring(
     }
 }
 
+/// v9 ticket 182: whether any of `ids` has a window, asked without moving one.
+pub(crate) fn is_open(ids: &[String], gdbus: &mut dyn FnMut(&[String]) -> Result<String>) -> bool {
+    ids.iter().any(|id| {
+        gdbus(&crate::actions::windows_call("State", &[id]))
+            .is_ok_and(|said| matches!(state(&said), "minimized" | "background" | "focused"))
+    })
+}
+
 /// The installed desktop IDs of `app`, one of [`crate::actions::AGENT_APPS`], by desktop ID.
 pub fn installed_ids(app: &str) -> Vec<String> {
-    #[cfg(test)]
-    if let Some(root) = crate::stand_in() {
-        let roots = [root.join("applications")];
-        let listed = crate::system::desktop::catalog_at(&roots, &[]).unwrap_or_default();
-        return ids_of(app, listed.iter().map(|(_, path)| path.as_str()));
-    }
-    let listed = crate::system::desktop::catalog().unwrap_or_default();
+    let listed = crate::system::desktop::listed().unwrap_or_default();
     ids_of(app, listed.iter().map(|(_, path)| path.as_str()))
+}
+/// v9 ticket 182: the desktop ID and path of the entry that starts the app known by `ids`.
+/// None: only hidden ones, such as a link handler, which can't be launched.
+/// ponytail: of several (a stable and a beta) the first; ask which if that is ever the wrong one.
+pub(crate) fn entry(ids: &[String]) -> Option<(String, String)> {
+    let listed = crate::system::desktop::listed().unwrap_or_default();
+    (listed.into_iter())
+        .filter_map(|(_, path)| Some((crate::actions::desktop_id(&path)?, path)))
+        .find(|(id, _)| ids.contains(id))
 }
 fn ids_of<'a>(app: &str, paths: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut ids = paths

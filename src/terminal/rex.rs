@@ -10,13 +10,14 @@ impl Terminal {
         if let Some(why) = row.host.and_then(rex::missing) {
             return Err(why.into());
         }
-        if row.state == AgentState::NotRunning {
-            return self.offer_agent_start(&row.name, "Rex");
-        }
         let open = crate::actions::Action::RexAttach(row.name.clone());
         self.actions.submit(open, None)?;
         self.clear_finished(std::slice::from_ref(&row.name));
-        self.notice = format!("Opening {} in a terminal.", row.name);
+        // v9 ticket 182: the worker starts one that isn't running, then shows it.
+        self.notice = match row.state {
+            AgentState::NotRunning => format!("Starting {} in Rex.", row.name),
+            _ => format!("Opening {} in a terminal.", row.name),
+        };
         Ok(())
     }
     /// A press attends to the agents it sends to or starts, to those in tmux it goes to, and

@@ -23,7 +23,7 @@ pub const NO_ZREX: &str = "zrex isn't installed; Go to needs it (github.com/sirn
 const NO_SERVER: &str = "no Rex server is running";
 /// Its terminal is gone, or no longer the agent's.
 pub(crate) const ENDED: &str = "it ended, or another program is in its terminal now";
-const NOT_RUNNING: &str = "it isn't running in Rex; a prompt starts it";
+pub(crate) const NOT_RUNNING: &str = "it isn't running in Rex; a prompt starts it";
 /// One call takes 0.03 s; starting Rex's server takes longer.
 const LIMIT: Duration = Duration::from_secs(10);
 

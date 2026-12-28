@@ -1208,6 +1208,9 @@ fn a_focus_change_a_job_claimed_lets_go_of_keys_but_cancels_nothing() {
     let config = mappings::load_config(&path).unwrap();
     ui.codex_go_to.insert("job".into()); // cleared only when actions are cancelled
     vibeconsole_core::front::claim(brought);
+    // v9 ticket 182: nor does this terminal losing the focus to it.
+    ui.release_for_own_focus().unwrap();
+    assert!(ui.codex_go_to.contains("job"));
     ui.follow_focus(&config, Ok(Some(brought.into()))).unwrap();
     vibeconsole_core::front::unclaim();
     assert_eq!(ui.profile.as_deref(), Some("Brought"));

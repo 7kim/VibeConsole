@@ -2467,12 +2467,23 @@ impl Terminal {
         use crate::actions::Action;
         match row.host {
             Some(mappings::Host::Orca) => {
-                let (session, _) = self
-                    .agents
-                    .orca_places
-                    .get(&row.name)
-                    .and_then(OrcaPlace::live)
-                    .ok_or_else(|| self.no_orca_pane(&row.name))?;
+                let place = self.agents.orca_places.get(&row.name);
+                let Some((session, _)) = place.and_then(OrcaPlace::live) else {
+                    // Several run, or its chosen session can't come back. One that runs only in
+                    // another folder isn't it, as for a prompt: it is started.
+                    if let Some(OrcaPlace::Several(_) | OrcaPlace::Ended) = place {
+                        return Err(self.no_orca_pane(&row.name).into());
+                    }
+                    // v9 ticket 182: the worker starts Orca and the agent, or says what is missing.
+                    let start = Action::OrcaJump {
+                        agent: format!("@{}", row.name),
+                        folder: "/".into(), // only for an agent without a folder of its own
+                        pane: None,
+                    };
+                    self.actions.submit(start, None)?;
+                    self.notice = format!("Starting {} in Orca.", row.name);
+                    return Ok(());
+                };
                 self.actions.submit(
                     Action::OrcaJump {
                         agent: session.kind.clone(),
@@ -2491,9 +2502,12 @@ impl Terminal {
                 };
                 let id = crate::actions::vibe_window(&row.window, &mut tmux);
                 let Some(id) = id.ok().flatten() else {
-                    // v7.7 ticket 257: no tmux server, no `vibe` session or no window of its
-                    // own: say so and offer its start (Ensure agent).
-                    return self.offer_agent_start(&row.name, "tmux");
+                    // v9 ticket 182: no tmux server, no `vibe` session or no window of its
+                    // own: the worker starts it, then shows it.
+                    self.actions
+                        .submit(Action::TmuxJump(row.window.clone()), None)?;
+                    self.notice = format!("Starting {} in tmux.", row.name);
+                    return Ok(());
                 };
                 // v9 ticket 181: a terminal that shows it is brought forward, by the worker.
                 if mappings::load_config(&self.path)?.tmux_popup || self.tmux_attached() {
@@ -2630,25 +2644,6 @@ impl Terminal {
         };
         self.clear_finished(&[name.to_owned()]);
         self.notice = shown;
-        Ok(())
-    }
-    /// v7.7 ticket 257: the agent isn't running in tmux: start it through its Ensure agent
-    /// step (its own launch, identifiers only) once asked; Cancel and Esc start nothing.
-    fn offer_agent_start(&mut self, name: &str, host: &str) -> Result<()> {
-        use crate::actions::{Action, Step};
-        let asked = format!("{name} isn't running in {host} yet: start it?");
-        let start = format!("Start {name}");
-        // A dialog over the command list shows only with the list closed (as Problem rows).
-        let at_menu = std::mem::replace(&mut self.at_menu, false);
-        let picked = question(self, &asked, &["Cancel".into(), start]);
-        self.at_menu = at_menu;
-        if picked? != Some(1) {
-            self.notice = format!("{name} isn't running in {host} yet; nothing started.");
-            return Ok(());
-        }
-        let ensure = Action::Sequence(vec![Step::Agent(name.into())]);
-        self.actions.submit_own(ensure)?; // v7.9 ticket 156: no pad's
-        self.notice = format!("Starting {name} in {host}.");
         Ok(())
     }
     /// v7.7 ticket 159: what the click at (column, row) lands on in the frame on screen: a
@@ -4969,7 +4964,7 @@ impl Terminal {
         if self.menu_pad_on() == before {
             return Ok(());
         }
-        self.release_all(ModeCause::MenuButtons)?;
+        self.release_for_own_focus()?;
         if self.layer != 1 {
             self.layer_key = None;
             self.apply_layer(1)?;
@@ -5180,7 +5175,7 @@ impl Terminal {
         if own.unwrap_or(self.modes.configuring()) == before {
             return Ok(());
         }
-        self.release_all(ModeCause::MenuButtons)?;
+        self.release_for_own_focus()?;
         self.reload_keyboard()
     }
     /// The focused window's title; None when it can't be told (no extension method, the

@@ -559,10 +559,21 @@ pub(crate) fn launch_request(
     run(&strings(&["launch", path])).map_err(|e| format!("launcher failed to start: {e}"))?;
     Ok("Native launch request accepted; window/readiness not verified".into())
 }
+/// [`catalog`], or a test's stand-in one.
+pub(crate) fn listed() -> Result<Vec<(String, String)>> {
+    #[cfg(test)]
+    if let Some(root) = crate::stand_in() {
+        return catalog_at(&[root.join("applications")], &[]);
+    }
+    catalog()
+}
 pub(crate) fn launch(path: &str, cancelled: &impl Fn() -> bool) -> Result<String> {
     let session = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
         && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
-    launch_request(path, &catalog()?, session, |args| {
+    let session = session || crate::emulated().is_some(); // recorded, not run
+    #[cfg(test)]
+    let session = session || crate::stand_in().is_some();
+    launch_request(path, &listed()?, session, |args| {
         dispatch_unpiped(launcher(in_unit()), args, cancelled).map(|()| String::new())
     })
 }

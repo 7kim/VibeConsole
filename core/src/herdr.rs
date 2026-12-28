@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 const CORE: &str = "herdr-core";
 const LABEL: &str = "vibeconsole";
 const MARK: &str = "VIBECONSOLE_HERDR";
-const NOT_RUNNING: &str = "it isn't running in herdr; a prompt starts it";
+pub(crate) const NOT_RUNNING: &str = "it isn't running in herdr; a prompt starts it";
 const NO_WINDOW: &str = "herdr's window isn't open";
 const NO_APP: &str = "herdr's desktop app isn't installed (herdr.dev)";
 /// A person's unfinished words in the agent's input hold a prompt back for up to a minute; a
@@ -585,6 +585,14 @@ pub(crate) fn window_does(args: &[&str], cancelled: &dyn Fn() -> bool) -> Result
             Err(plain(&said).into())
         }
     }
+}
+/// v9 ticket 182: the app's window takes commands; also when there is no `herdr-app` to ask.
+pub(crate) fn window_answers(cancelled: &dyn Fn() -> bool) -> bool {
+    crate::installed("herdr-app").is_none_or(|app| {
+        let args = strings(&["status"]);
+        crate::actions::dispatch_bytes(crate::program(&app), &args, &cancelled, 1 << 20, LIMIT)
+            .is_ok()
+    })
 }
 pub(crate) fn window(word: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let (_, name, args) = (WINDOW.iter().find(|(w, ..)| *w == word)).ok_or("unknown command")?;

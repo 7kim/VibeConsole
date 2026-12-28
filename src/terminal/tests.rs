@@ -24758,54 +24758,60 @@ fn a_replugged_akai_without_its_port_yet_waits_through_the_grace() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// v7.7 ticket 257: Enter on a tmux agent with no tmux server says so plainly and asks,
-/// opening on Cancel; Cancel starts nothing; Start submits the agent's Ensure agent step
-/// to the (fake) dispatcher. No tmux or agent is started.
+/// v9 ticket 182: Go to on an agent that isn't running asks nothing: one job for the (fake)
+/// dispatcher starts it and shows it. In Orca it is named, so its own folder and session count;
+/// one that runs twice is refused. No tmux or agent is started.
 #[test]
-fn going_to_an_agent_not_in_tmux_offers_to_start_it() {
+fn going_to_a_stopped_agent_starts_and_shows_it() {
     use crate::actions::Action;
-    let (dir, mut ui, ran, _) = configure_session("agent-not-in-tmux");
+    let (dir, mut ui, ran, _) = configure_session("agent-not-running");
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-    ui.agents.states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
+    ui.agents.states = vec![("asker".into(), "w5".into(), AgentState::NotRunning)];
     let folder = dir.to_string_lossy().into_owned();
-    ui.agents.places = vec![(mappings::Host::Tmux, Some(folder))];
-    ui.at_menu = true;
-    let asked = "asker isn't running in tmux yet: start it?";
-    let go = |ui: &mut Terminal, keys: &[Key]| {
+    let _there = vibeconsole_core::FakeInstalled::set(&["rex", "zrex", "herdr-core"]);
+    let started = |ui: &mut Terminal, host: mappings::Host| {
+        ui.agents.places = vec![(host, Some(folder.clone()))];
         ui.script = Some(Play {
-            steps: keys.iter().map(|k| Step::Key(*k)).collect(),
             tmux_down: true,
             ..Play::default()
         });
-        assert_eq!(command_menu(ui).unwrap(), None);
-        ui.script.take().unwrap()
+        let row = ui.agent_rows().remove(0);
+        let went = ui.go_to_agent(&row).map_err(|e| e.to_string());
+        let play = ui.script.take().unwrap();
+        assert!(play.screens.is_empty(), "it asks nothing");
+        went.map(|()| ran.recv_timeout(Duration::from_secs(2)).unwrap())
     };
-    // Enter on the agent, Go to it, Enter on Cancel, Esc leaves Live.
-    let play = go(&mut ui, &[Key::Enter, Key::Enter, Key::Enter, Key::Escape]);
-    let question = (play.screens.iter())
-        .map(|s| plain_rows(s).join("\n"))
-        .find(|s| s.contains(asked))
-        .expect("the plain question shows");
-    assert!(question.contains("> Cancel"), "opens on Cancel");
-    assert!(!question.contains("error connecting"), "no raw tmux error");
-    assert_eq!(
-        play.ran,
-        ["tmux list-windows -t =vibe -F #{window_id}\t#{window_name}"]
-    );
-    assert!(ui.notice.contains("nothing started"), "{}", ui.notice);
-    assert!(
-        ran.recv_timeout(Duration::from_millis(300)).is_err(),
-        "Cancel runs nothing"
-    );
-    ui.live_start = true;
-    go(
-        &mut ui,
-        &[Key::Enter, Key::Enter, Key::Down, Key::Enter, Key::Escape],
-    );
-    assert_eq!(
-        ran.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Action::Sequence(vec![crate::actions::Step::Agent("asker".into())])
-    );
+    let orca = Action::OrcaJump {
+        agent: "@asker".into(),
+        folder: "/".into(),
+        pane: None,
+    };
+    for (host, action, says) in [
+        (
+            mappings::Host::Tmux,
+            Action::TmuxJump("w5".into()),
+            "Starting asker in tmux.",
+        ),
+        (
+            mappings::Host::Rex,
+            Action::RexAttach("asker".into()),
+            "Starting asker in Rex.",
+        ),
+        (
+            mappings::Host::Herdr,
+            Action::HerdrFocus("asker".into()),
+            "Starting asker in herdr.",
+        ),
+        (mappings::Host::Orca, orca, "Starting asker in Orca."),
+    ] {
+        assert_eq!(started(&mut ui, host).unwrap(), action);
+        assert_eq!(ui.notice, says);
+    }
+    let several = OrcaPlace::Several(vec!["/a".into(), "/b".into()]);
+    ui.agents.orca_places.insert("asker".into(), several);
+    let refused = started(&mut ui, mappings::Host::Orca).unwrap_err();
+    assert!(refused.contains("no unique live pane"), "{refused}");
+    assert!(ran.recv_timeout(Duration::from_millis(100)).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
