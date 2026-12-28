@@ -3961,7 +3961,6 @@ impl Host {
                         Ability::SendWithoutEnter,
                         "a bot takes only whole messages; turn Enter on",
                     ),
-                    (Ability::Dictate, NO_BOTS_YET),
                     (Ability::Answer, NO_BOTS_YET),
                     (Ability::Read, NO_BOTS_YET),
                     (Ability::Close, "a bot stays; pause or delete it in Orca"),

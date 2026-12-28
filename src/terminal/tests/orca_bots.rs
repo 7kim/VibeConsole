@@ -305,8 +305,15 @@ fn every_page_says_what_a_bot_does_and_a_terminal_agent_stays_its_own() {
     let rows = ui.agent_rows();
     let row = rows.iter().find(|r| r.name == "bots-working").unwrap();
     let host = row.host.unwrap();
-    let why = host.cannot(mappings::Ability::Dictate).unwrap();
+    let why = host.cannot(mappings::Ability::Read).unwrap();
     assert!(why.contains("can't do this with a bot yet"), "{why}");
+    assert_eq!(host.cannot(mappings::Ability::Dictate), None);
+
+    // Dictating to one: refused while its chat asks, whatever a state file of its name says.
+    hear(&mut ui, Some(&list), &ps);
+    let asks = ui.voice_waiting("bots-working");
+    assert_eq!(asks, Some("answer in its chat in Orca"));
+    assert_eq!(ui.voice_waiting("bots-idle"), None);
 
     // Ticket 104: going to it opens its chat, and one that had finished is then at rest, until
     // its chat says something newer.

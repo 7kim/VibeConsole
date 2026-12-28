@@ -6,7 +6,7 @@
 //! terminal of Orca's own, and none for a paused bot.
 
 use crate::Result;
-use crate::actions::{orca_reply, orca_value, strings};
+use crate::actions::{orca_command, orca_reply, orca_value, strings};
 use crate::status::{AgentState, Report, Source, host_time, orca_state, valid_id};
 use serde_json::Value;
 
@@ -19,6 +19,8 @@ pub struct Bot {
     /// The program it runs (`claude`).
     pub kind: String,
     pub report: Report,
+    /// Whether a chat of it waits on your answer; None: Orca doesn't tell.
+    pub asks: Option<bool>,
     /// Its own folder on this computer. None: a paired computer's bot, or not told.
     pub home: Option<String>,
 }
@@ -77,6 +79,7 @@ pub fn read(list: &str, ps: Option<&str>) -> Option<Bots> {
         });
         let report = home.and_then(|home| chats_say(home["agents"].as_array()?));
         let report = report.unwrap_or_else(|| said(AgentState::StatusUnknown));
+        let asks = (report.state != AgentState::StatusUnknown).then(|| report.state.asks());
         let busy = report.state == AgentState::Thinking || report.state.asks();
         let report = match entry["paused"].as_bool() {
             // You can still talk to a paused bot; what it does then counts more.
@@ -96,6 +99,7 @@ pub fn read(list: &str, ps: Option<&str>) -> Option<Bots> {
                 false => "bot".into(),
             },
             report,
+            asks,
             home: home.and_then(|home| Some(home["path"].as_str()?.to_owned())),
         });
     }
@@ -199,6 +203,23 @@ pub(crate) fn send(name: &str, chat: &str, text: &str, orca: Orca) -> Result<Str
         ""
     };
     Ok(format!("accepted by {name} in Orca{waits}"))
+}
+/// The Orca ID of the bot that agent `name` is.
+fn id_of(name: &str) -> Option<String> {
+    let config = crate::mappings::read_config(&crate::mappings::config_path().ok()?).ok()?;
+    let mut bots = config.agents.into_iter().filter(|a| a.host.backend().bots);
+    bots.find(|a| a.name == name)?.session
+}
+pub(crate) fn is(name: &str) -> bool {
+    id_of(name).is_some()
+}
+/// Asked now: whether a chat of the bot `name` waits on a question or a permission. None: Orca
+/// can't tell.
+pub(crate) fn asks(name: &str, cancelled: &dyn Fn() -> bool) -> Option<bool> {
+    let said = |args: &[&str]| orca_command(&strings(args), &cancelled).ok();
+    let list = said(&["bot", "list", "--json"])?;
+    let ps = said(&["worktree", "ps", "--json"])?;
+    read(&list, Some(&ps))?.get(&id_of(name)?)?.asks
 }
 /// Shows the Home Chat of bot `id` in Orca's window.
 pub(crate) fn go_to(name: &str, id: &str, orca: Orca) -> Result<String> {

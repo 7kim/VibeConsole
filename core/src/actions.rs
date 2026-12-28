@@ -5294,10 +5294,26 @@ fn perform(
             enter,
         } => send_prompt(file, agent, *enter, cancelled),
         Action::DictatedPrompt { agent, text } => {
-            if matches!(
-                crate::status::read(agent),
-                crate::status::AgentState::NeedsInput | crate::status::AgentState::NeedsDecision
-            ) {
+            let bot = crate::bots::is(agent);
+            match bot.then(|| crate::bots::asks(agent, cancelled)) {
+                None | Some(Some(false)) => {}
+                Some(Some(true)) => {
+                    let first = "answer in its chat in Orca";
+                    return Err(format!("{agent} is asking you something; {first}").into());
+                }
+                Some(None) => {
+                    let why = "Orca can't tell whether it is asking you something";
+                    return Err(format!("dictation not sent to {agent}: {why}").into());
+                }
+            }
+            // A state file of a bot's name is another program's.
+            if !bot
+                && matches!(
+                    crate::status::read(agent),
+                    crate::status::AgentState::NeedsInput
+                        | crate::status::AgentState::NeedsDecision
+                )
+            {
                 return Err("agent is waiting; use Answer mode".into());
             }
             // v9 ticket 21: T3 Code alone knows, and may take the words as the answer.
@@ -5314,7 +5330,13 @@ fn perform(
                     format!("Dictation {went} ({} characters)", text.chars().count())
                 })
                 // Host failures can echo submitted text.
-                .map_err(|_| format!("send dictation: delivery to {agent} failed").into())
+                .map_err(|_| {
+                    let look = match bot {
+                        true => "; look in its chat before you say it again",
+                        false => "",
+                    };
+                    format!("send dictation: delivery to {agent} failed{look}").into()
+                })
         }
         Action::PromptOwn {
             file,
@@ -7168,6 +7190,7 @@ mod tests {
             format!(
                 "for a in \"$@\"; do printf '<%s>' \"$a\" >> '{r}/order.log'; done; echo >> '{r}/order.log'; \
                  case \"$1 $2 $3\" in 'bot chats open') cat '{r}/open.json';; \
+                 'bot list --json') cat '{r}/list.json';; 'worktree ps --json') cat '{r}/ps.json';; \
                  'bot chats '*) cat '{r}/chats.json';; 'agent send '*) cat '{r}/send.json';; esac; \
                  grep -q '\"ok\":false' '{r}/send.json' && [ \"$1\" = agent ] && exit 1; exit 0"
             ),
@@ -7269,6 +7292,80 @@ mod tests {
         let said = perform(&send(false), None, &|| false, &|_| Ok(())).unwrap_err();
         assert!(said.to_string().contains("only whole messages"), "{said}");
         assert!(!root.join("order.log").exists());
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// Dictated words go like a prompt, unless the bot is asking: they could be taken for the
+    /// answer. No failure repeats them, and each points at the chat.
+    #[test]
+    fn dictation_to_a_bot_waits_for_no_question_and_never_repeats_the_words() {
+        let (root, stand_in, replies) = stand_in_bot("bot-dictate");
+        let bots: serde_json::Value =
+            serde_json::from_str(include_str!("../../testdata/orca-bots.json")).unwrap();
+        fs::write(root.join("chats.json"), replies["chats"].to_string()).unwrap();
+        fs::write(root.join("list.json"), bots["list"].to_string()).unwrap();
+        // Another program of this name waits: that isn't the bot.
+        crate::status::write("bug", crate::status::AgentState::NeedsInput).unwrap();
+        let dictate = Action::DictatedPrompt {
+            agent: "bug".into(),
+            text: "secret words".into(),
+        };
+        let echo = serde_json::json!({"ok": false, "error": {"message": "bad: secret words"}});
+        for (state, reply, says, went) in [
+            (
+                "done",
+                &replies["accepted"],
+                Ok("Dictation accepted by bug in Orca (12 characters)"),
+                1,
+            ),
+            (
+                "waiting",
+                &replies["accepted"],
+                Err("bug is asking you something; answer in its chat in Orca"),
+                0,
+            ),
+            (
+                "done",
+                &echo,
+                Err(
+                    "send dictation: delivery to bug failed; look in its chat before you say it again",
+                ),
+                1,
+            ),
+        ] {
+            let mut ps = bots["ps"].clone();
+            ps["result"]["worktrees"][2]["agents"][0]["state"] = state.into();
+            fs::write(root.join("ps.json"), ps.to_string()).unwrap();
+            fs::write(root.join("send.json"), reply.to_string()).unwrap();
+            let _ = fs::remove_file(root.join("order.log"));
+            let said = perform(&dictate, None, &|| false, &|_| Ok(()));
+            assert_eq!(
+                said.map_err(|e| e.to_string()),
+                says.map(str::to_owned).map_err(str::to_owned)
+            );
+            let log = fs::read_to_string(root.join("order.log")).unwrap();
+            assert_eq!(log.matches("<--text=secret words>").count(), went, "{log}");
+        }
+        // Orca can't tell what it does, paused or not, or gives no answer: the words stay here.
+        let unsaid =
+            "dictation not sent to bug: Orca can't tell whether it is asking you something";
+        let mut cut = bots["ps"].clone();
+        cut["result"]["truncated"] = true.into();
+        for (paused, ps) in [
+            (false, cut.to_string()),
+            (true, cut.to_string()),
+            (false, "".into()),
+        ] {
+            let mut list = bots["list"].clone();
+            list["result"]["bots"][1]["paused"] = paused.into();
+            fs::write(root.join("list.json"), list.to_string()).unwrap();
+            fs::write(root.join("ps.json"), ps).unwrap();
+            let _ = fs::remove_file(root.join("order.log"));
+            let said = perform(&dictate, None, &|| false, &|_| Ok(()));
+            assert_eq!(said.unwrap_err().to_string(), unsaid);
+            let log = fs::read_to_string(root.join("order.log")).unwrap();
+            assert!(!log.contains("<send>"), "{log}");
+        }
         drop(stand_in);
         fs::remove_dir_all(root).unwrap();
     }

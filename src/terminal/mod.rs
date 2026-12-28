@@ -4187,24 +4187,24 @@ impl Terminal {
         vibeconsole_core::listen_probe::activate_title(title, on_bus(|args| Host::run(self, args)))
     }
 
-    fn voice_waiting(&mut self, agent: &str) -> bool {
-        let waiting = |state| matches!(state, AgentState::NeedsDecision | AgentState::NeedsInput);
-        if self
-            .agents
-            .states
-            .iter()
-            .any(|(name, _, state)| name == agent && waiting(*state))
-        {
-            return true;
+    /// What to do first when `agent` asks something: words said now could be its answer.
+    fn voice_waiting(&mut self, agent: &str) -> Option<&'static str> {
+        let asks = |ui: &Self| {
+            let all = ui.agents.states.iter();
+            all.into_iter().any(|a| a.0 == agent && a.2.asks())
+        };
+        if !asks(self) {
+            #[cfg(not(test))]
+            self.refresh_agent_states();
         }
-        #[cfg(not(test))]
-        self.refresh_agent_states();
-        waiting(crate::status::read(agent))
-            || self
-                .agents
-                .states
-                .iter()
-                .any(|(name, _, state)| name == agent && waiting(*state))
+        // A bot has no state file: one of its name is another program's.
+        let bot = self.agents.is_bot(agent);
+        let waits = asks(self) || !bot && crate::status::read(agent).asks();
+        waits.then_some(if bot {
+            orca_bots::ANSWER
+        } else {
+            "use Answer mode"
+        })
     }
 
     fn start_voice(
@@ -4214,8 +4214,8 @@ impl Terminal {
         add_selection: bool,
         review: bool,
     ) -> Result<()> {
-        if self.voice_waiting(&agent) {
-            return Err(format!("{agent} is waiting; use Answer mode").into());
+        if let Some(first) = self.voice_waiting(&agent) {
+            return Err(format!("{agent} is waiting; {first}").into());
         }
         let config = mappings::load_config(&self.path).map_err(stage(Stage::FileIo))?;
         let target = config
@@ -4406,8 +4406,8 @@ impl Terminal {
                 release?;
                 self.notice = match result {
                     Ok(Some(crate::listening::Outcome::Send(text))) if released => {
-                        if self.voice_waiting(&agent) {
-                            format!("{agent} is waiting; use Answer mode")
+                        if let Some(first) = self.voice_waiting(&agent) {
+                            format!("{agent} is waiting; {first}")
                         } else {
                             let text = match selection {
                                 Some(selection) => format!("{text}\n\n{selection}"),

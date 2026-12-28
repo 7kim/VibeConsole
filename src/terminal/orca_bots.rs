@@ -83,6 +83,7 @@ pub(super) fn choose(
     }
     Ok(Some((bot.id.clone(), bot.kind.clone())))
 }
+pub(super) const ANSWER: &str = "answer in its chat in Orca";
 /// An effort or model line would only be a message in its chat.
 pub(super) const NO_KNOB: &str = "is a bot; set its model and effort in Orca";
 impl Terminal {
