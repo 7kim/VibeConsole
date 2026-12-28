@@ -400,6 +400,18 @@ fn lock() -> std::sync::MutexGuard<'static, Last> {
     static LAST: Mutex<Last> = Mutex::new(BTreeMap::new());
     LAST.lock().unwrap_or_else(PoisonError::into_inner)
 }
+/// Keeps what a background ask about thread `id` got. `before`: when the answer it found was kept.
+fn polled(agent: &str, id: &str, before: Option<Instant>, seen: Seen) {
+    // A prompt may have started another thread meanwhile.
+    if saved_thread(agent).as_deref() != Some(id) {
+        return;
+    }
+    let mut last = lock();
+    // A settle or a prompt overtook it: what it says is older than what is known.
+    if last.get(agent).map(|(at, _)| *at) == before {
+        last.insert(agent.into(), (Instant::now(), Some(seen)));
+    }
+}
 /// T3 Code's last answer for `agent`, asked again on a background thread when old, one agent at a
 /// time, so a slow T3 never stalls the session. None: not answered yet.
 pub fn seen(agent: &str) -> Option<Seen> {
@@ -416,6 +428,7 @@ pub fn seen(agent: &str) -> Option<Seen> {
         && !ASKING.swap(true, Ordering::AcqRel)
     {
         let agent = agent.to_owned();
+        let before = last.as_ref().map(|(at, _)| *at);
         std::thread::spawn(move || {
             let seen = match shown(&id, "0", &mut |args| run(args, SHOW_LIMIT, &|| false)) {
                 Ok(thread) => Seen::Thread(Box::new(thread)),
@@ -427,10 +440,7 @@ pub fn seen(agent: &str) -> Option<Seen> {
                 }
                 Err(_) => Seen::Unknown,
             };
-            // A prompt may have started another thread meanwhile.
-            if saved_thread(&agent).as_deref() == Some(&id) {
-                lock().insert(agent, (Instant::now(), Some(seen)));
-            }
+            polled(&agent, &id, before, seen);
             ASKING.store(false, Ordering::Release);
         });
     }
@@ -635,6 +645,48 @@ mod tests {
             Some(Seen::Unknown) => {}
             other => panic!("{other:?}"),
         }
+        forget(agent).unwrap();
+    }
+
+    /// A background ask that began before a settle or a prompt, and answers after it, is old: it
+    /// doesn't bring the finished state back. One that nothing overtook is kept.
+    #[test]
+    fn an_ask_overtaken_by_a_settle_or_a_prompt_is_dropped() {
+        let agent = "t3-overtaken";
+        forget(agent).unwrap();
+        prompt(agent, "/w", "t3", "first", &mut |_| Ok(recorded("start"))).unwrap();
+        let id = saved_thread(agent).unwrap();
+        let finished = || Seen::Thread(Box::new(thread(&recorded("done")).unwrap()));
+        let kept_at = || lock().get(agent).map(|(at, _)| *at);
+        let state = || match lock().get(agent) {
+            Some((_, Some(Seen::Thread(thread)))) => Some(thread.report.state),
+            _ => None,
+        };
+        polled(agent, &id, kept_at(), finished());
+        assert_eq!(state(), Some(AgentState::Finished), "the first answer");
+        polled(agent, &id, kept_at(), finished());
+        assert_eq!(state(), Some(AgentState::Finished), "asked again");
+
+        let before = kept_at();
+        let mut settled: Value = serde_json::from_str(&recorded("done")).unwrap();
+        settled["thread"]["settled"] = true.into();
+        let mut done = false;
+        settle_with(agent, &mut |args| match args[1].as_str() {
+            "settle" => {
+                done = true;
+                Ok(String::new())
+            }
+            _ if done => Ok(settled.to_string()),
+            _ => Ok(recorded("done")),
+        })
+        .unwrap();
+        polled(agent, &id, before, finished());
+        assert_eq!(state(), Some(AgentState::Idle), "settled meanwhile");
+
+        let before = kept_at();
+        prompt(agent, "/w", "t3", "again", &mut |_| Ok(recorded("send"))).unwrap();
+        polled(agent, &id, before, finished());
+        assert_eq!(state(), None, "prompted meanwhile");
         forget(agent).unwrap();
     }
 
