@@ -3,6 +3,7 @@ mod change_agents;
 mod change_input;
 mod crash;
 mod detect;
+mod dictation;
 mod history;
 mod insights;
 mod needs_me;
@@ -40,6 +41,7 @@ use crate::{
 };
 use agent_buttons::{AgentDo, EnterHold, own_row, tmux_app_menu, tmux_popup_menu};
 use change_input::change_input;
+use dictation::{check, dictation_health, dictation_menu, shortcut_menu};
 use history::*;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
 use projects::*;
@@ -74,7 +76,6 @@ use vibeconsole_core::session::gather::{
 use vibeconsole_core::session::lights::Lights;
 use vibeconsole_core::session::pages::*;
 use vibeconsole_core::session::pause::{Opener, PauseCause};
-use vibeconsole_core::session::problems::flow_shortcut_advice;
 use vibeconsole_core::session::run_mode::{ModeCause, Modes, Page, Released, RunMode};
 use vibeconsole_core::system::clock::local;
 use vibeconsole_core::system::desktop::{AS_ADMIN, SETTINGS, SPEAK, on_bus};
@@ -308,6 +309,16 @@ trait Screen {
     fn draw(&mut self, text: &str) -> Result<()>;
     fn key(&mut self) -> Result<Option<Key>>;
     fn details_row_at(&self, _column: u16, _row: u16) -> Option<usize> {
+        None
+    }
+    /// Drops what was typed and not read yet.
+    fn forget_typed(&mut self) {}
+    /// Whether the last key was Alt with another one, which menus take as Esc.
+    fn alt_held(&self) -> bool {
+        false
+    }
+    /// Whether VibeConsole's own window has the focus; None: it can't be told.
+    fn focused(&self) -> Option<bool> {
         None
     }
     /// v7.7 ticket 211: time since the program started; tests pass a clock.
@@ -4232,7 +4243,7 @@ impl Terminal {
         }
         if config.flow_shortcut.is_empty() {
             return Err(
-                "record Wispr Flow's push-to-talk shortcut in 8 System → Hold to talk".into(),
+                "record Wispr Flow's push-to-talk shortcut in 8 System → Hold to talk, with Wispr Flow as the Dictation app".into(),
             );
         }
         if !self.dictation.running().map_err(stage(Stage::CheckFlow))? {
@@ -4542,9 +4553,8 @@ impl Terminal {
         if self.dictation_capture.is_some() {
             return Ok(());
         }
-        let app = mappings::load_config(&self.path)
-            .map_err(stage(Stage::FileIo))?
-            .dictation;
+        let config = mappings::load_config(&self.path).map_err(stage(Stage::FileIo))?;
+        let app = config.dictation;
         let assistant = action == Action::OpenWhisprAssistant;
         let label = if assistant {
             "Tell an agent"
@@ -4560,7 +4570,9 @@ impl Terminal {
         }
         // v7.9 ticket 277: Flow's shortcut is held by the keyboard; Handy is its CLI; every
         // other app is a `BusApp`.
-        if let Some(mut bus) = app.bus() {
+        let held = !assistant && !config.talk_shortcut().is_empty(); // v9 ticket 06: any app's
+        if held {
+        } else if let Some(mut bus) = app.bus() {
             if assistant {
                 bus = crate::actions::OPENWHISPR_ASSISTANT;
             }
@@ -4677,60 +4689,6 @@ impl Terminal {
         }
         self.end_listening();
     }
-    /// wispr-flow ticket 11: whether the keyboard holds keys for Hold to talk on `pad` when
-    /// the config saved now wants none, or the reverse. An unreadable one is `talk_refused`'s.
-    fn talk_keys_stale(&self, pad: Control) -> bool {
-        let Some(keyboard) = self.output.as_ref().map(|o| &o.keyboard) else {
-            return false;
-        };
-        keyboard.controls().any(|c| c == pad)
-            && mappings::load_config(&self.path).is_ok_and(|c| {
-                let keys = c.dictation == mappings::Dictation::Flow && !c.flow_shortcut.is_empty();
-                keyboard.has_keys(pad) != keys
-            })
-    }
-    /// v7.9 ticket 33: why Hold to talk can't hold Flow's shortcut now, if it can't.
-    fn talk_refused(&self) -> Option<String> {
-        match mappings::load_config(&self.path) {
-            Err(error) => return Some(stage(Stage::FileIo)(error).to_string()),
-            // v7.9 ticket 106: Handy needs no shortcut, only to be running.
-            Ok(c) if c.dictation == mappings::Dictation::Handy => {
-                return match (self.handy_running)() {
-                    Ok(true) => None,
-                    Ok(false) => Some(
-                        "process: unavailable: Handy isn't running; start Handy, then hold again"
-                            .into(),
-                    ),
-                    Err(error) => Some(format!(
-                        "process: whether Handy is running is unknown: {}",
-                        vibeconsole_core::unstaged(&error)
-                    )),
-                };
-            }
-            // v7.9 tickets 108, 109: a D-Bus app's owner is checked at the press.
-            Ok(c) if c.dictation.bus().is_some() => return None,
-            Ok(c) if c.flow_shortcut.is_empty() => {
-                return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Hold to talk › Push-to-talk shortcut".into());
-            }
-            // `with_gamepad`'s v7 ticket 112 rule: modifiers alone never reach this terminal.
-            Ok(c)
-                if self.own_focus.unwrap_or(self.modes.configuring())
-                    && crate::flow::only_modifiers(&c.flow_shortcut) =>
-            {
-                return Some("not while VibeConsole's own window is in front: Flow's shortcut is only modifiers, which never reach it".into());
-            }
-            Ok(_) => {}
-        }
-        match self.dictation.running() {
-            Ok(true) => None,
-            Ok(false) => Some(
-                "Wispr Flow isn't running; start it (8 System › Start or repair Wispr Flow)".into(),
-            ),
-            Err(error) => Some(format!(
-                "process: whether Wispr Flow is running is unknown: {error}"
-            )),
-        }
-    }
     /// The keyboard's mappings: the MIDI context's plus, with a controller open, the Xbox
     /// layout (saved buttons over the defaults), active beside any program.
     /// v7.9 ticket 33: Hold to talk becomes a held shortcut of Flow's recorded keys.
@@ -4760,14 +4718,12 @@ impl Terminal {
         {
             // v7.9 ticket 106: Handy is toggled by the session, so its control stays keyless.
             let config = mappings::load_config(&self.path)?;
-            let keys = match config.dictation {
-                mappings::Dictation::Flow => config.flow_shortcut,
-                _ => Vec::new(),
-            };
+            // v9 ticket 06: unless a shortcut of its own is recorded for it.
+            let keys = config.talk_shortcut();
             for m in all.iter_mut() {
                 if m.action == crate::actions::Action::HoldToTalk && !keys.is_empty() {
                     m.action = crate::actions::Action::Shortcut;
-                    m.keys = keys.clone();
+                    m.keys = keys.to_vec();
                 }
             }
         }
@@ -9048,6 +9004,16 @@ impl Screen for Terminal {
         self.screen("")
             .details_row_at(self.size(), (usize::from(column), usize::from(row)))
     }
+    fn forget_typed(&mut self) {
+        self.drop_typed();
+        self.pad_keys.clear();
+    }
+    fn alt_held(&self) -> bool {
+        self.typed.alt && !self.pad_key
+    }
+    fn focused(&self) -> Option<bool> {
+        self.terminal_focus.or(self.own_focus)
+    }
     fn key(&mut self) -> Result<Option<Key>> {
         self.resume_configure()?;
         self.tick()?;
@@ -11579,7 +11545,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         13 => installer_menu(ui, path),
         14 => spoken_menu(ui, path),
         15 => hard_level_menu(ui, path),
-        16 => flow_shortcut_menu(ui, path),
+        16 => shortcut_menu(ui, path),
         17 => tmux_app_menu(ui, path),
         18 => dictation_menu(ui, path),
         21 => passwords_menu(ui, path),
@@ -11588,6 +11554,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         24 => projects_menu(ui, path),
         25 => tmux_popup_menu(ui, path),
         26 => what_works(ui, path),
+        27 => check(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -11596,122 +11563,6 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
     Ok(())
 }
 
-/// v7.9 ticket 33: 8 System › Hold to talk › Push-to-talk shortcut. VibeConsole can't read
-/// Flow's own setting, so the user records the same shortcut here with the shortcut recorder;
-/// Hold to talk holds it. Clear removes it (Hold to talk then refuses, saying why).
-fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    let now = match config.flow_shortcut.is_empty() {
-        true => "none recorded".to_owned(),
-        false => config.flow_shortcut.join("+"),
-    };
-    // wispr-flow ticket 03: checked only while Flow is the Dictation app (ticket 11).
-    let desktop = match config.dictation.repairable() {
-        true => ui.flow_shortcuts(),
-        false => crate::flow::Shortcuts::Any,
-    };
-    let limit = match (desktop.verdict(&config.flow_shortcut), &desktop) {
-        (crate::flow::Verdict::Bad(why, approved), _) => {
-            format!("\n{why}. {}", flow_shortcut_advice(approved.as_deref()))
-        }
-        (crate::flow::Verdict::Unverified(why), _) => format!("\nNot verified: {why}."),
-        (_, crate::flow::Shortcuts::Portal(Ok(approved))) => format!(
-            "\nThe desktop approved {} for Flow's push-to-talk.",
-            approved.shown()
-        ),
-        _ => String::new(),
-    };
-    let title = format!(
-        "Push-to-talk shortcut: {now}{limit}\nVibeConsole can't read Wispr Flow's own setting: record the shortcut Flow uses for push-to-talk (Flow › Settings › Shortcuts). Hold to talk holds it while its control is held."
-    );
-    let rows = strings(&["Record or select the shortcut", "Clear", "Back"]);
-    config.flow_shortcut = match choose(ui, &title, &rows)? {
-        Some(0) => match shortcut(ui, &config.flow_shortcut)? {
-            Some(ShortcutInput::Selected(keys)) => keys,
-            Some(ShortcutInput::Recorded(steps)) => match steps.as_slice() {
-                [crate::actions::Step::Keys(keys)] => keys.clone(),
-                _ => {
-                    return Err(
-                        "validation: Flow's push-to-talk shortcut is one chord; record it again"
-                            .into(),
-                    );
-                }
-            },
-            None => return Ok(()),
-        },
-        Some(1) => Vec::new(),
-        _ => return Ok(()),
-    };
-    mappings::flow_rules(&config.flow_shortcut).map_err(stage(Stage::Validation))?;
-    if let Err(why) = desktop.check(&config.flow_shortcut) {
-        let mut rows = vec![format!("Keep {now} (nothing is saved)")];
-        rows.extend((crate::flow::COMPATIBLE.iter()).map(|keys| format!("Use {}", keys.join("+"))));
-        let refusal = [
-            format!("Not saved: {}", stage(Stage::Validation)(why)),
-            "Use saves it in VibeConsole only: set the same shortcut in Flow (Flow › Settings › Shortcuts).".into(),
-        ];
-        let picked = question_listing(ui, &refusal.join("\n"), "See why", &refusal, 2, &rows)?;
-        let Some(keys) = picked.and_then(|i| crate::flow::COMPATIBLE.get(i.checked_sub(1)?)) else {
-            return Ok(());
-        };
-        config.flow_shortcut = crate::actions::strings(keys);
-    }
-    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
-}
-/// v9 ticket 05: 8 System › Hold to talk › Dictation health: doctor's dictation lines, read
-/// when it opens, on Refresh and after another Dictation app is picked. Read only: it starts,
-/// repairs and saves nothing itself.
-fn dictation_health(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    loop {
-        let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-        let Some(lines) = ui.dictation_health(&config)? else {
-            return Ok(());
-        };
-        let problems = lines.iter().filter(|l| l.starts_with("Problem · ")).count();
-        let head = match problems {
-            0 => "Nothing found that stops it. Only a test in an editor shows it types.".to_owned(),
-            1 => "Not ready: 1 problem below, with what to do.".to_owned(),
-            n => format!("Not ready: {n} problems below, each with what to do."),
-        };
-        let lines = (lines.iter())
-            .map(|l| {
-                l.strip_prefix("Problem · ")
-                    .map_or(l.clone(), |p| format!("! {p}"))
-            })
-            .collect::<Vec<_>>();
-        // Rows, so a narrow terminal scrolls them instead of cutting them short.
-        let rows = wrapped_rows(ui, &lines);
-        let actions = strings(&["Refresh", "Dictation app…", "Back"]);
-        let title = format!("Dictation health\n{head}");
-        match choose_at(ui, &title, &[&rows[..], &actions].concat(), rows.len())? {
-            Some(at) if at == rows.len() + 1 => dictation_menu(ui, path)?,
-            Some(at) if at == rows.len() + 2 => return Ok(()),
-            Some(_) => {} // Refresh, or a line: read again
-            None => return Ok(()),
-        }
-    }
-}
-/// v7.9 ticket 106: 8 System › Hold to talk › Dictation app: what Hold to talk drives. Wispr
-/// Flow holds its recorded shortcut; Handy is toggled (`handy --toggle-transcription`) on the
-/// press and the release.
-fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    let title = format!(
-        "Dictation app: {}\nWispr Flow uses its recorded push-to-talk shortcut. Handy and OpenWhispr toggle recording on press and release. On GNOME, set OpenWhispr's Activation Mode to toggle for controller Hold to talk. Leave OpenWhispr idle before pressing the control. Vocalinux starts on the press and stops on the release; turn on External Activation in Vocalinux (Settings → Shortcuts), and on GNOME set its Clipboard Paste Shortcut to Ctrl+Shift+V.",
-        config.dictation.name()
-    );
-    let mut rows: Vec<String> = mappings::Dictation::ALL
-        .iter()
-        .map(|d| d.name().to_owned())
-        .collect();
-    rows.push("Back".into());
-    let Some(&picked) = choose(ui, &title, &rows)?.and_then(|i| mappings::Dictation::ALL.get(i))
-    else {
-        return Ok(());
-    };
-    config.dictation = picked;
-    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
-}
 /// v7.9 ticket 32: a level between the soft and the hard hits: the middle of the widest gap
 /// between them (above the softest of the two groups, at most the hardest's lowest hit).
 /// None until there are soft and hard hits, or when every hit reads 127 (Full Level).

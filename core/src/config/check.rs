@@ -364,7 +364,7 @@ mod tests {
             "  1 assignment moves under Program 2",
             "  2 assignments move under Program 1",
             "  1 assignment moves under Xbox Program 2",
-            "settings.json: version 12, as this VibeConsole saves it",
+            "settings.json: version 13, as this VibeConsole saves it",
             "config restore",
         ] {
             assert!(said.contains(line), "{line}: {said}");

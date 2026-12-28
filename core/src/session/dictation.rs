@@ -444,9 +444,15 @@ pub fn dictation_lines(config: &crate::mappings::Config) -> Vec<(String, bool)> 
         }
         None => crate::flow::running(),
     };
+    let keys = config.talk_shortcut();
     // Not running stops Hold to talk; unknown is said as unknown, not as stopped.
     let stops = matches!(running, Ok(false));
     let mut out = vec![(dictation_line(config.dictation, running), stops)];
+    if !config.dictation.repairable() && !keys.is_empty() {
+        let name = config.dictation.name();
+        let line = format!("Push-to-talk shortcut: {} ({name}'s own)", keys.join("+"));
+        out.push((line, false));
+    }
     if config.dictation.repairable() {
         let run = &mut *crate::gamepad::run_program();
         let health = crate::flow::health(&config.flow_shortcut, run);

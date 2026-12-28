@@ -238,6 +238,10 @@ struct Script {
     tools: VecDeque<Option<(i32, &'static str, &'static str)>>,
     tool_calls: Vec<Vec<String>>,
     submitted: Vec<crate::actions::Action>,
+    /// v9 ticket 06: the terminal's last focus report (`Key::Focus` in `keys`).
+    focused: Option<bool>,
+    /// The next Escapes are Alt with another key.
+    alt: bool,
     /// The runtime folder Test mic records into (None: `XDG_RUNTIME_DIR` isn't set).
     runtime: Option<PathBuf>,
     /// v7.7 ticket 168: the PATH and home folder Set up agents looks in.
@@ -381,6 +385,15 @@ impl Screen for Script {
     fn clock(&mut self) -> Duration {
         self.clock
     }
+    fn forget_typed(&mut self) {
+        self.screens.push("(typing dropped)".into());
+    }
+    fn focused(&self) -> Option<bool> {
+        self.focused
+    }
+    fn alt_held(&self) -> bool {
+        self.alt
+    }
     fn key(&mut self) -> Result<Option<Key>> {
         self.clock += Duration::from_secs(1);
         if let Some(names) = self.late_names.take() {
@@ -394,6 +407,11 @@ impl Screen for Script {
             (self.change.take().unwrap().1)();
         }
         self.keys_read += 1;
+        if let Some(Key::Focus(on)) = self.keys.front() {
+            self.focused = Some(*on);
+            self.keys.pop_front();
+            return Ok(None);
+        }
         Ok(Some(self.keys.pop_front().unwrap_or_else(|| {
             panic!(
                 "script exhausted at:\n{}",
@@ -1365,7 +1383,7 @@ fn the_coding_pack_installs_for_a_chosen_agent_into_a_chosen_program() {
         .unwrap_or_else(|| panic!("no Install page:\n{screens}"));
     for row in [
         "Replaces: Xbox X: Backspace (default) → Prompt coding-continue → codex + Enter",
-        "Left out: Tell an agent: no Wispr Flow push-to-talk shortcut recorded (8 System › Hold to talk) Hold to talk: no Wispr Flow",
+        "Left out: Tell an agent: no Wispr Flow push-to-talk shortcut recorded (8 System › Hold to talk, with Wispr Flow as the Dictation app) Hold to talk: no Wispr Flow",
         "Prompts: coding-continue: new",
         "coding-commit: yours, kept as it is",
     ] {
@@ -4994,6 +5012,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             PROJECTS,
             TMUX_POPUP,
             WHAT_WORKS,
+            DICTATION_CHECK,
             PRACTICE,
         ])
         .chain(lists)
@@ -27616,7 +27635,7 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
         let same = config_folder(&path) == before;
         let saved = mappings::load_config(&path)
             .unwrap()
-            .flow_shortcut
+            .talk_shortcut()
             .join("+");
         (ui.screens, saved, same)
     };
@@ -35003,7 +35022,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21660;
+    const TERMINAL_LINES: usize = 21511;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).
@@ -37741,6 +37760,7 @@ mod caps_lock;
 mod change_agents;
 mod chat_apps;
 mod detect;
+mod dictation;
 mod held_keys;
 mod herdr;
 mod insights;

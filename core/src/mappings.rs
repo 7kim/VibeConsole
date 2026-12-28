@@ -885,7 +885,7 @@ pub fn config_path() -> Result<PathBuf> {
 }
 
 /// The dictation app Hold to talk drives. Older configurations default to Wispr Flow.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Dictation {
     #[default]
     Flow,
@@ -943,6 +943,9 @@ pub struct Config {
     /// v7.9 ticket 33 (settings.json v3): Wispr Flow's push-to-talk shortcut, recorded by the
     /// user (VibeConsole can't read Flow's). Empty: none recorded; Hold to talk refuses.
     pub flow_shortcut: Vec<String>,
+    /// v9 ticket 06 (settings.json v13): the other dictation apps' own, each recorded by the
+    /// user; Hold to talk then holds it instead of asking the app itself ([`Config::talk_shortcut`]).
+    pub app_shortcuts: std::collections::BTreeMap<Dictation, Vec<String>>,
     /// v7.9 ticket 36 (settings.json v4): the app (desktop ID) the user shows tmux agents in:
     /// answer mode's A is a tap while it's focused with a tmux client attached. None: unknown.
     pub tmux_app: Option<String>,
@@ -3098,7 +3101,7 @@ pub fn starter_pack(
             ];
             // Both hold Flow's recorded shortcut (Hold to talk only when Flow dictates).
             let no_shortcut = config.flow_shortcut.is_empty();
-            let why = "no Wispr Flow push-to-talk shortcut recorded (8 System › Hold to talk)";
+            let why = "no Wispr Flow push-to-talk shortcut recorded (8 System › Hold to talk, with Wispr Flow as the Dictation app)";
             let tell = Action::TellAgent {
                 agent: agent.into(),
                 selection: false,
@@ -3675,6 +3678,7 @@ impl Config {
             start_flow: false,
             stale_after_minutes: 30,
             flow_shortcut: Vec::new(),
+            app_shortcuts: Default::default(),
             tmux_app: None,
             dictation: Dictation::Flow,
             agent_dir: None,
@@ -4335,12 +4339,28 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
     Ok(())
 }
 impl Config {
+    /// The push-to-talk shortcut recorded for the selected Dictation app; empty: none.
+    pub fn talk_shortcut(&self) -> &[String] {
+        match self.dictation {
+            Dictation::Flow => &self.flow_shortcut,
+            app => self.app_shortcuts.get(&app).map_or(&[], Vec::as_slice),
+        }
+    }
+    /// Records it, for that app alone; empty: clears it.
+    pub fn set_talk_shortcut(&mut self, keys: Vec<String>) {
+        match self.dictation {
+            Dictation::Flow => self.flow_shortcut = keys,
+            app if keys.is_empty() => drop(self.app_shortcuts.remove(&app)),
+            app => drop(self.app_shortcuts.insert(app, keys)),
+        }
+    }
     /// Every rule a config keeps, whichever file or screen it came from (v9 ticket 10). A load
     /// and a save both check it; nothing it refuses is ever saved.
     pub fn validate(&self) -> Result<()> {
         self.validate_devices()?;
         self.validate_mappings()?;
-        flow_shortcut_valid(&self.flow_shortcut).map_err(at("flow_shortcut"))?;
+        talk_shortcut_valid(Dictation::Flow, &self.flow_shortcut).map_err(at("flow_shortcut"))?;
+        app_shortcuts_valid(&self.app_shortcuts).map_err(at("app_shortcuts"))?;
         flow_rules(&self.flow_shortcut).map_err(at("flow_shortcut"))?;
         crate::projects::validate(&self.projects).map_err(at("projects"))?;
         crate::projects::validate_programs(&self.program_projects)?;
@@ -4848,9 +4868,22 @@ fn layer_button_free(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// v7.9 ticket 33: Flow's push-to-talk shortcut is none, or keys as a shortcut saves them
+/// v9 ticket 06: an entry is another app's recorded shortcut, never Flow's or an empty one.
+pub fn app_shortcuts_valid(
+    shortcuts: &std::collections::BTreeMap<Dictation, Vec<String>>,
+) -> Result<()> {
+    for (app, keys) in shortcuts {
+        if *app == Dictation::Flow || keys.is_empty() {
+            let name = app.name();
+            return Err(format!("{name} push-to-talk shortcut: has no place here").into());
+        }
+        talk_shortcut_valid(*app, keys)?;
+    }
+    Ok(())
+}
+/// v7.9 ticket 33: an app's push-to-talk shortcut is none, or keys as a shortcut saves them
 /// (no mouse buttons or wheel: it is held on the keyboard).
-pub fn flow_shortcut_valid(keys: &[String]) -> Result<()> {
+pub fn talk_shortcut_valid(app: Dictation, keys: &[String]) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
@@ -4858,7 +4891,8 @@ pub fn flow_shortcut_valid(keys: &[String]) -> Result<()> {
         || keys.iter().any(|k| MOUSE_KEYS.iter().any(|(m, _)| m == k))
     {
         return Err(format!(
-            "Wispr Flow push-to-talk shortcut {:?}: keyboard keys only, as Select keys names them",
+            "{} push-to-talk shortcut {:?}: keyboard keys only, as Select keys names them",
+            app.name(),
             keys.join("+")
         )
         .into());

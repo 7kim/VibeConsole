@@ -307,6 +307,7 @@ pub const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
 pub const PROJECTS: usize = SETTING + 24; // v9 ticket 17
 pub const TMUX_POPUP: usize = SETTING + 25; // v9 ticket 24
 pub const WHAT_WORKS: usize = SETTING + 26; // v9 ticket 28
+pub const DICTATION_CHECK: usize = SETTING + 27; // v9 ticket 06
 pub const CLOSES: &str = "closes when finished";
 /// The pop-up switch for tmux and Rex agents, in words.
 pub fn popup_text(config: &mappings::Config) -> &'static str {
@@ -609,7 +610,7 @@ pub const TABS: [(&str, TabRows); 10] = [
                 "Push-to-talk shortcut",
                 Some((
                     SETTING + 16,
-                    "Wispr Flow's push-to-talk shortcut, recorded once: Hold to talk holds it while its control is held.",
+                    "The Dictation app's push-to-talk shortcut; each app keeps its own. Hold to talk holds it while its control is held.",
                 )),
             ),
             (
@@ -617,6 +618,13 @@ pub const TABS: [(&str, TabRows); 10] = [
                 Some((
                     DICTATION_HEALTH,
                     "Whether dictation is ready, what is wrong and what to do, and how the last Flow repair ended. Opening it changes nothing.",
+                )),
+            ),
+            (
+                "Check that speech becomes text",
+                Some((
+                    DICTATION_CHECK,
+                    "Say three words into an empty box here. It passes only when they arrive as text. Nothing you say is kept by VibeConsole.",
                 )),
             ),
             ("Sound", None),
@@ -1990,10 +1998,17 @@ impl Pages {
                         ),
                         one(
                             format!(
-                                "Push-to-talk shortcut · {} (Wispr Flow's; Hold to talk holds it)",
-                                match config.flow_shortcut.is_empty() {
+                                "Push-to-talk shortcut · {} ({}'s; {})",
+                                match config.talk_shortcut().is_empty() {
                                     true => "none recorded".into(),
-                                    false => config.flow_shortcut.join("+"),
+                                    false => config.talk_shortcut().join("+"),
+                                },
+                                config.dictation.name(),
+                                match config.talk_shortcut().is_empty()
+                                    && !config.dictation.repairable()
+                                {
+                                    true => "Hold to talk asks it itself",
+                                    false => "Hold to talk holds it",
                                 }
                             ),
                             Some(SETTING + 16),
@@ -2001,6 +2016,11 @@ impl Pages {
                         one(
                             "Dictation health · ready or not, what's wrong, the last repair".into(),
                             Some(DICTATION_HEALTH),
+                        ),
+                        one(
+                            "Check that speech becomes text · say three words, nothing is kept"
+                                .into(),
+                            Some(DICTATION_CHECK),
                         ),
                         // v7.8 ticket 25 (developer test 25: it was missing from this pane).
                         head("Sound"),

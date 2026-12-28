@@ -377,9 +377,11 @@ impl Keyboard {
     pub fn held(&self) -> usize {
         self.held.len()
     }
-    /// Whether this keyboard holds or taps keys of its own for `control`.
-    pub fn has_keys(&self, control: Control) -> bool {
-        (self.assignments.iter()).any(|a| a.control == control && !a.keys.is_empty())
+    /// The keys this keyboard holds or taps for `control`.
+    pub fn keys(&self, control: Control) -> &[Key] {
+        (self.assignments.iter())
+            .find(|a| a.control == control && !a.keys.is_empty())
+            .map_or(&[], |a| &a.keys)
     }
 
     pub fn active(&self, control: Control) -> bool {

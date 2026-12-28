@@ -316,6 +316,7 @@ pub(super) struct Settings {
     #[serde(deserialize_with = "nullable")]
     varlock_dir: Option<String>,
     tmux_popup: bool,
+    app_shortcuts: BTreeMap<Dictation, Vec<String>>,
 }
 fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
     for (added, key, before) in [
@@ -329,6 +330,7 @@ fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
         (10, "stale_after_minutes", json!(30)),
         (11, "varlock_dir", Value::Null),
         (12, "tmux_popup", json!(false)),
+        (13, "app_shortcuts", json!({})),
     ] {
         if version < added {
             map.insert(key.into(), before);
@@ -356,6 +358,7 @@ impl Settings {
             stale_after_minutes: config.stale_after_minutes,
             varlock_dir: config.varlock_dir.clone(),
             tmux_popup: config.tmux_popup,
+            app_shortcuts: config.app_shortcuts.clone(),
         }
     }
     fn apply(self, config: &mut Config, version: u64) -> Result<()> {
@@ -363,7 +366,11 @@ impl Settings {
         check("env", mappings::validate_variables(&env, "startup"))?;
         check(
             "flow_shortcut",
-            mappings::flow_shortcut_valid(&self.flow_shortcut),
+            mappings::talk_shortcut_valid(Dictation::Flow, &self.flow_shortcut),
+        )?;
+        check(
+            "app_shortcuts",
+            mappings::app_shortcuts_valid(&self.app_shortcuts),
         )?;
         if (self.tmux_app.as_ref()).is_some_and(|id| !mappings::valid_app_id(id)) {
             return Err(field("tmux_app", "must be an app's desktop ID"));
@@ -409,6 +416,7 @@ impl Settings {
         look.seen_moved = self.seen_7_7;
         look.seen_xbox_lock = self.seen_xbox_lock;
         look.spoken = self.spoken;
+        config.app_shortcuts = self.app_shortcuts;
         config.flow_shortcut = self.flow_shortcut;
         // v7.9 ticket 252: one Flow can't use loads as none recorded, with a notice; Hold to talk
         // then says to record it again.

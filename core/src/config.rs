@@ -34,8 +34,10 @@ const PROJECT_RENAMING_VERSION: u64 = 3;
 /// passwords; older files have none. v10 (v9 ticket 13) adds `stale_after_minutes`, when an
 /// unconfirmed agent's report is too old to count; older files: 30. v11 (v9 ticket 27) adds
 /// `varlock_dir` and a saved password's `varlock`; older files have neither. v12 (v9 ticket 24)
-/// adds `tmux_popup`, whether tmux agents (since v9 ticket 185 Rex ones too) pop up; older files: off.
-pub const SETTINGS_VERSION: u64 = 12;
+/// adds `tmux_popup`, whether tmux agents (since v9 ticket 185 Rex ones too) pop up; older files: off. v13 (v9 ticket 06)
+/// adds `app_shortcuts`, the other dictation apps' own push-to-talk shortcuts; `flow_shortcut`
+/// stays Wispr Flow's, and older files have none for the others.
+pub const SETTINGS_VERSION: u64 = 13;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -3478,6 +3480,85 @@ mod tests {
                 .flow_shortcut
                 .is_empty()
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 06: each dictation app keeps its own push-to-talk shortcut over switches and a
+    /// restart. An older file's one is Wispr Flow's, whichever app it had selected.
+    #[test]
+    fn each_dictation_app_keeps_its_own_shortcut() {
+        use mappings::Dictation::{Flow, Handy, OpenWhispr, Vocalinux};
+        let dir = folder("app-shortcuts");
+        let path = dir.join("mappings.tsv");
+        let file = dir.join("settings.json");
+        let mut config = changed();
+        for (app, keys) in [(Flow, vec!["CapsLock"]), (Handy, vec!["Ctrl", "Space"])] {
+            config.dictation = app;
+            config.set_talk_shortcut(crate::actions::strings(&keys));
+            mappings::save_config(&path, &config).unwrap();
+            config = mappings::load_config(&path).unwrap();
+        }
+        for (app, keys) in [
+            (Flow, "CapsLock"),
+            (OpenWhispr, ""),
+            (Handy, "Ctrl+Space"),
+            (Vocalinux, ""),
+            (Flow, "CapsLock"),
+        ] {
+            config.dictation = app;
+            mappings::save_config(&path, &config).unwrap();
+            config = mappings::load_config(&path).unwrap();
+            assert_eq!(config.talk_shortcut().join("+"), keys, "{}", app.name());
+        }
+        // One cleared leaves the other's.
+        config.set_talk_shortcut(Vec::new());
+        mappings::save_config(&path, &config).unwrap();
+        let good = fs::read_to_string(&file).unwrap();
+        let saved: Value = serde_json::from_str(&good).unwrap();
+        assert_eq!(saved["flow_shortcut"], json!([]));
+        assert_eq!(saved["app_shortcuts"], json!({"handy": ["Ctrl", "Space"]}));
+
+        // Refused, and the file stays as it was: an app it doesn't know, Flow's in the wrong
+        // place, keys that are none, an empty one.
+        for (bad, says) in [
+            (json!({"dictate-o-matic": ["Ctrl"]}), "app_shortcuts"),
+            (json!({"wispr-flow": ["Ctrl"]}), "Wispr Flow"),
+            (json!({"handy": ["MouseLeft"]}), "Handy"),
+            (json!({"handy": ["Hyper"]}), "app_shortcuts"),
+            (json!({"handy": []}), "Handy"),
+        ] {
+            let mut value = saved.clone();
+            value["app_shortcuts"] = bad;
+            let text = serde_json::to_string_pretty(&value).unwrap();
+            fs::write(&file, &text).unwrap();
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(
+                error.contains("settings.json") && error.contains(says),
+                "{says}: {error}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+        fs::write(&file, &good).unwrap();
+        config.app_shortcuts.insert(Handy, vec!["MouseLeft".into()]);
+        assert!(mappings::save_config(&path, &config).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), good, "a failed save");
+
+        // Version 12 had one shortcut, Flow's, also with another app selected.
+        let mut old = saved;
+        old["version"] = json!(12);
+        old["dictation"] = json!("openwhispr");
+        old["flow_shortcut"] = json!(["CapsLock"]);
+        old.as_object_mut().unwrap().remove("app_shortcuts");
+        fs::write(&file, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+        let mut loaded = reload(&path).unwrap();
+        assert_eq!(loaded.look.notice, None);
+        assert!(loaded.talk_shortcut().is_empty(), "none for OpenWhispr");
+        loaded.dictation = Flow;
+        assert_eq!(loaded.talk_shortcut(), ["CapsLock"]);
+        mappings::save_config(&path, &loaded).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], SETTINGS_VERSION);
+        assert_eq!(saved["app_shortcuts"], json!({}));
         fs::remove_dir_all(dir).unwrap();
     }
 

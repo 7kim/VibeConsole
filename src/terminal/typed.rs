@@ -24,12 +24,17 @@ const LOOK: Duration = Duration::from_millis(5);
 pub(super) struct Typed {
     /// The last look found a key, so crossterm may hold another.
     pub(super) more: bool,
+    /// The last key came with Alt, so its `Key::Escape` isn't the Esc key.
+    pub(super) alt: bool,
 }
 impl Typed {
     /// The next one, if the terminal has bytes or `more` is set.
     pub(super) fn next(&mut self) -> io::Result<Option<Event>> {
         self.more = event::poll(LOOK)?;
-        self.more.then(event::read).transpose()
+        let event = self.more.then(event::read).transpose()?;
+        self.alt = matches!(&event, Some(Event::Key(key))
+            if key.modifiers.contains(With::ALT) && key.code != KeyCode::Esc);
+        Ok(event)
     }
     /// Drops the keys crossterm already read. A failure shows at the next read.
     pub(super) fn clear(&mut self) {

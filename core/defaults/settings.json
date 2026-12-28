@@ -1,5 +1,5 @@
 {
-  "version": 12,
+  "version": 13,
   "theme": "Tokyo Night",
   "agents_view": "table",
   "share_usage": false,
@@ -14,5 +14,6 @@
   "passwords": [],
   "stale_after_minutes": 30,
   "varlock_dir": null,
-  "tmux_popup": false
+  "tmux_popup": false,
+  "app_shortcuts": {}
 }
