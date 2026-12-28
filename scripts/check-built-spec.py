@@ -14,6 +14,8 @@ exit 1 with each finding named). `mise run check` runs it.
 - Finished tickets: every V1–V6 ticket (archive/tickets/) and every v7–v7.9 ticket, each on
   exactly one `Tickets:` line. A later version's ticket may be listed (closing one that changes
   what the user sees adds it), at most once, and must exist.
+- V1–V6 tickets are finished and mirrored as closed GitHub issues: without archive/tickets/ they
+  aren't looked up, and the last line says so.
 - The built spec and the tickets are git-ignored: without the spec the check says it was
   skipped and passes, so a fresh clone and CI pass.
 """
@@ -24,6 +26,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC = ROOT / "docs/v1-v7.9/spec/SPEC-what-is-built.md"
+ARCHIVE = ROOT / "archive/tickets"
 BUILT = ["v7", "v7.7", "v7.8", "v7.9"]  # every ticket of these is finished (resolved or wontfix)
 
 
@@ -100,7 +103,7 @@ def names(spec, tabs, families):
 def finished():
     """Every finished ticket as (version, number) -> its file."""
     tickets = {}
-    for f in (ROOT / "archive/tickets").glob("[0-9][0-9]-*.md"):
+    for f in ARCHIVE.glob("[0-9][0-9]-*.md"):
         tickets[("V1–V6", f.name[:2])] = f
     for version in BUILT:
         for f in (ROOT / "docs" / version / "tickets").glob("*/issues/*.md"):
@@ -125,7 +128,9 @@ def listed(spec):
 
 def exists(version, number):
     if version == "V1–V6":
-        return any((ROOT / "archive/tickets").glob(f"{number}-*.md"))
+        if not ARCHIVE.is_dir():
+            return True
+        return any(ARCHIVE.glob(f"{number}-*.md"))
     return any((ROOT / "docs" / version / "tickets").glob(f"*/issues/{number}-*.md"))
 
 
@@ -164,7 +169,8 @@ def main():
     if missing or problems:
         print(f"built spec: {len(missing) + len(problems)} finding(s)")
         return 1
-    print(f"built spec: ok · {checked} names (tabs, tab rows, action families) · {count} finished tickets, each on one Tickets: line")
+    skipped = "" if ARCHIVE.is_dir() else " · V1–V6 not looked up: no archive/tickets here"
+    print(f"built spec: ok · {checked} names (tabs, tab rows, action families) · {count} finished tickets, each on one Tickets: line{skipped}")
     return 0
 
 

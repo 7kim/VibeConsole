@@ -81,7 +81,7 @@ Create a new file under `docs/<version>/tickets/<version>-<feature>/issues/` (ne
 
 ## When a skill says "fetch the relevant ticket"
 
-Read the file at the referenced path. The user will normally pass the path or the ticket number directly. Old tickets are in `archive/tickets/`.
+Read the file at the referenced path. The user will normally pass the path or the ticket number directly. V1–V6 tickets are closed GitHub issues titled `V1–V6 #NN` (and in `archive/tickets/` where that folder is kept).
 
 ## Wayfinding operations
 
