@@ -1605,6 +1605,15 @@ pub fn uses_of(
     program: Option<&(Context, crate::feedback::Payload)>,
     names: &dyn Fn(&crate::actions::Action) -> bool,
 ) -> Vec<String> {
+    uses_and_steps_of(config, program, names, &|_| false)
+}
+/// [`uses_of`], and the steps `also` matches: what [`clear_uses_and_steps`] clears together.
+pub(crate) fn uses_and_steps_of(
+    config: &Config,
+    program: Option<&(Context, crate::feedback::Payload)>,
+    names: &dyn Fn(&crate::actions::Action) -> bool,
+    also: &dyn Fn(&crate::actions::Step) -> bool,
+) -> Vec<String> {
     let emptied = emptied_by(config, names);
     let gone = |a: &crate::actions::Action| {
         names(a) || matches!(a, crate::actions::Action::SavedSequence(n) if emptied.contains(n))
@@ -1621,8 +1630,12 @@ pub fn uses_of(
     rest.mappings.retain(|m| !gone(&m.action));
     (rest.profiles.iter_mut()).for_each(|p| p.mappings.retain(|m| !gone(&m.action)));
     // A dry run fails only where clear_uses' own save would; that names the stage.
-    let next_gone =
-        drop_steps(&mut rest, &|s| step_goes(s, &gone, &emptied), named).unwrap_or_default();
+    let next_gone = drop_steps(
+        &mut rest,
+        &|s| also(s) || step_goes(s, &gone, &emptied),
+        named,
+    )
+    .unwrap_or_default();
     for profile in &config.profiles {
         uses.extend(
             (profile.mappings.iter())
@@ -1646,6 +1659,13 @@ pub fn clear_uses(
     config: &mut Config,
     names: &dyn Fn(&crate::actions::Action) -> bool,
 ) -> Result<()> {
+    clear_uses_and_steps(config, names, &|_| false)
+}
+pub(crate) fn clear_uses_and_steps(
+    config: &mut Config,
+    names: &dyn Fn(&crate::actions::Action) -> bool,
+    also: &dyn Fn(&crate::actions::Step) -> bool,
+) -> Result<()> {
     use crate::actions::Action;
     let emptied = emptied_by(config, names);
     let gone =
@@ -1657,7 +1677,9 @@ pub fn clear_uses(
     config.sequences.retain(|(_, steps)| !steps.is_empty());
     // v7.9 ticket 68: and the next-prompt: steps of an emptied prompt sequence; ticket 129:
     // and steps that do what goes.
-    drop_steps(config, &|s| step_goes(s, &gone, &emptied), |m| m.name(None))?;
+    drop_steps(config, &|s| also(s) || step_goes(s, &gone, &emptied), |m| {
+        m.name(None)
+    })?;
     Ok(())
 }
 /// A step that sends the next prompt of an emptied prompt sequence, or does what goes.
@@ -1846,6 +1868,81 @@ impl Config {
     }
 }
 impl Config {
+    /// v9 ticket 105: agent `from` is called `to` wherever the config names it: its prompts, knobs,
+    /// jumps, steps, the lights that follow it and its star. Presets keep their text.
+    pub fn rename_agent(&mut self, from: &str, to: &str) {
+        self.rename_agent_but_jumps(from, to);
+        self.rename_jumps(from, to);
+    }
+    pub(crate) fn rename_agent_but_jumps(&mut self, from: &str, to: &str) {
+        use crate::actions::{Action, Step};
+        let own_steps = |steps: &mut Vec<Step>| {
+            for step in steps {
+                if let Step::Agent(name) = step
+                    && name == from
+                {
+                    *name = to.into();
+                }
+            }
+        };
+        let herdr = (self.agents.iter()).any(|a| a.name == from && a.host.backend().named);
+        for agent in self.agents.iter_mut().filter(|a| a.name == from) {
+            agent.name = to.into();
+        }
+        let follows = self.device_lights.follows.iter_mut().flatten();
+        for name in follows.filter(|name| *name == from) {
+            *name = to.into();
+        }
+        for action in self.actions_mut() {
+            action.each_mut(&mut |action| match action {
+                Action::HerdrFocus(name) if herdr && name == from => *name = to.into(),
+                Action::Sequence(steps) | Action::PressSequence(steps) => own_steps(steps),
+                action => {
+                    if let Some(name) = action.own_agent_mut().filter(|name| *name == from) {
+                        *name = to.into();
+                    }
+                }
+            });
+        }
+        for (_, steps) in &mut self.step_sequences {
+            own_steps(steps);
+        }
+    }
+    /// v9 ticket 105: every control and saved sequence that names an agent there isn't, and which.
+    pub fn missing_agents(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut look = |owner: &dyn Fn() -> String, action: &crate::actions::Action| {
+            let named = action.agents().into_iter().map(str::to_owned);
+            for name in named.chain(action.rex_jumps()).chain(action.orca_jumps()) {
+                let one = (owner(), name);
+                if !self.agents.iter().any(|a| a.name == one.1) && !out.contains(&one) {
+                    out.push(one);
+                }
+            }
+        };
+        let label =
+            |m: &Mapping| format!("{} {}", program_label(m.context), learned_or_position(m));
+        for m in &self.mappings {
+            look(&|| label(m), &m.action);
+        }
+        for profile in &self.profiles {
+            for m in &profile.mappings {
+                look(
+                    &|| format!("profile {}: {}", profile.name, label(m)),
+                    &m.action,
+                );
+            }
+        }
+        for (name, steps) in &self.sequences {
+            let steps = crate::actions::Action::PromptSequence(steps.clone());
+            look(&|| format!("sequence {name}"), &steps);
+        }
+        for (name, steps) in &self.step_sequences {
+            let steps = crate::actions::Action::Sequence(steps.clone());
+            look(&|| format!("step sequence {name}"), &steps);
+        }
+        out
+    }
     /// Every action the config holds: the controls' (Default and profiles), the saved prompt
     /// sequences' and the saved step sequences'.
     pub(crate) fn actions_mut(&mut self) -> impl Iterator<Item = &mut crate::actions::Action> {
@@ -2179,6 +2276,34 @@ pub fn mappings_request(wish: &str, devices: &[ProfileDevice], config: &Config) 
          Rules: only the controls listed below, behaviour hold or toggle, keyboard shortcuts as Key+Key names in the keys field (the 9th field), the action field always the word `shortcut`, no feedback. {NO_RISKY} Copy a control's line as it is and change only the keys (and behaviour if needed); never invent a control. The controls:\n{controls}"
     ))
 }
+/// The action that goes to `agent`; None: its host has none for a button.
+pub(crate) fn agent_jump(config: &Config, agent: &Agent) -> Result<Option<crate::actions::Action>> {
+    Ok(Some(match agent.host {
+        Host::Orca => crate::actions::Action::OrcaJump {
+            // v9 ticket 102: by name, so two agents in one folder have a jump each.
+            agent: if agent.session.is_some() {
+                format!("@{}", agent.name)
+            } else {
+                agent.launch.clone()
+            },
+            folder: config.agent_directory(agent)?.unwrap_or_else(|| "/".into()),
+            pane: None,
+        },
+        // v9 ticket 104: its chat.
+        Host::OrcaBot => crate::actions::Action::OrcaJump {
+            agent: format!("@{}", agent.name),
+            folder: "/".into(),
+            pane: None,
+        },
+        Host::Herdr => crate::actions::Action::HerdrFocus(agent.name.clone()),
+        // v7.7 ticket 182
+        Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
+        host if crate::rex::is(host) => crate::actions::Action::RexAttach(agent.name.clone()),
+        // v7.9 ticket 141: no pad jump; Live › Go to opens Codex's terminal (ticket 143).
+        // v9 ticket 21: nor to T3 Code; Go to opens it.
+        _ => return Ok(None),
+    }))
+}
 /// v7.7 ticket 168: Ask to map agents: jump buttons for the agents (Orca `orca-jump`, herdr
 /// `herdr-focus`), a needs-me button, and an octave light per agent.
 pub fn map_agents_request(
@@ -2194,30 +2319,8 @@ pub fn map_agents_request(
     let needs_me = crate::actions::Action::OrcaKeys(orca_needs_me_steps()).encode();
     let mut actions = format!("- needs-me (Orca's agent waiting on you): {needs_me}\n");
     for agent in &config.agents {
-        let action = match agent.host {
-            Host::Orca => crate::actions::Action::OrcaJump {
-                // v9 ticket 102: by name, so two agents in one folder have a jump each.
-                agent: if agent.session.is_some() {
-                    format!("@{}", agent.name)
-                } else {
-                    agent.launch.clone()
-                },
-                folder: config.agent_directory(agent)?.unwrap_or_else(|| "/".into()),
-                pane: None,
-            },
-            // v9 ticket 104: its chat.
-            Host::OrcaBot => crate::actions::Action::OrcaJump {
-                agent: format!("@{}", agent.name),
-                folder: "/".into(),
-                pane: None,
-            },
-            Host::Herdr => crate::actions::Action::HerdrFocus(agent.name.clone()),
-            // v7.7 ticket 182
-            Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
-            host if crate::rex::is(host) => crate::actions::Action::RexAttach(agent.name.clone()),
-            // v7.9 ticket 141: no pad jump; Live › Go to opens Codex's terminal (ticket 143).
-            // v9 ticket 21: nor to T3 Code; Go to opens it.
-            _ => continue,
+        let Some(action) = agent_jump(config, agent)? else {
+            continue;
         };
         actions += &format!("- jump to {}: {}\n", agent.name, action.encode());
     }

@@ -79,6 +79,22 @@ pub fn forget(agent: &str) -> Result<()> {
     lock().remove(agent);
     Ok(())
 }
+/// After agent `old` was saved as `new` (name, host), or removed: its thread goes with its name,
+/// and is forgotten once it is no T3 Code agent, so a later agent of that name starts its own.
+pub fn follow(
+    old: &crate::mappings::Agent,
+    new: Option<(&str, crate::mappings::Host)>,
+) -> Result<()> {
+    match new {
+        Some((name, host)) if host == old.host && host.backend().server.is_some() => {
+            match name == old.name {
+                true => Ok(()),
+                false => rename(&old.name, name),
+            }
+        }
+        _ => forget(&old.name),
+    }
+}
 /// A renamed agent keeps its thread.
 pub fn rename(old: &str, new: &str) -> Result<()> {
     forget(new)?;

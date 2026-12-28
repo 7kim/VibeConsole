@@ -4951,6 +4951,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             ASK_MAPPINGS,
             ASK_SETUP_AGENTS,
             ASK_MAP_AGENTS,
+            AGENT_CHANGE,
             ASK_PROMPT,
             ASK_SEQUENCE,
             ASK_PRESET,
@@ -5595,6 +5596,7 @@ fn every_ask_carries_its_own_skill_for_every_agent() {
         AskKind::Mappings,
         AskKind::SetupAgents,
         AskKind::MapAgents,
+        AskKind::AgentChange,
         AskKind::Prompt,
         AskKind::Sequence,
         AskKind::Preset,
@@ -34494,7 +34496,7 @@ fn renaming_or_removing_an_agent_carries_its_devices() {
     );
     assert_eq!(saved.device_lights.follows[2].as_deref(), Some("claude2"));
     // Remove -> Remove.
-    ui.keys = [Down, Enter, Down, Enter].into();
+    ui.keys = [Down, Enter, Down, Enter, Down, Enter].into(); // Clear them, then Remove
     agent_choice(&mut ui, &path, 0).unwrap();
     let saved = mappings::load_config(&path).unwrap();
     assert!(saved.agents.is_empty());
@@ -34989,13 +34991,13 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21714;
+    const TERMINAL_LINES: usize = 21660;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).
     /// v9 ticket 103 counts Orca's bots (three more: state, going to it, what it runs);
     /// ticket 104 two more: finding its chat, its jump for Ask to map agents.
-    const HOST_USES: usize = 50;
+    const HOST_USES: usize = 49;
     fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -37724,6 +37726,7 @@ mod agent_buttons;
 mod agent_state;
 mod answer_by_command;
 mod caps_lock;
+mod change_agents;
 mod chat_apps;
 mod detect;
 mod held_keys;

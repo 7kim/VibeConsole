@@ -11,6 +11,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │   Ask Claude Code for mappings… · fills your empty Default buttons                              │
 │   Ask Claude Code to set up agents… · finds agent CLIs and project folders                      │
 │   Ask Claude Code to map agents… · jump buttons, octave lights, needs-me                        │
+│   Add, rename or remove an agent… · say it, such as "add the Bug investigation bot"             │
 │   Ask Claude Code for a prompt… · asks what you need, then writes it                            │
 │   Ask Claude Code for a prompt sequence… · from your skills and prompts                         │
 │   Ask Claude Code for a preset… · a named whole setup, saved for later                          │
@@ -35,6 +36,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │     Ask for mappings · vibeconsole-ask-mappings                                                 │
 │     Ask to set up agents · vibeconsole-ask-setup-agents                                         │
 │     Ask to map agents · vibeconsole-ask-map-agents                                              │
+│     Add, rename or remove an agent · vibeconsole-add-agent                                      │
 │     Ask for a prompt · vibeconsole-ask-prompt                                                   │
 │     Ask for a prompt sequence · vibeconsole-ask-sequence                                        │
 │     Ask for a preset · vibeconsole-ask-preset                                                   │

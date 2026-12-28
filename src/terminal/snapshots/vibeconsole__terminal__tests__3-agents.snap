@@ -22,7 +22,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │   Oh My Pi · CLI not found · hooks not set up · no report received yet · Enter: install, repai… │
 │   Pi · CLI not found · hooks not set up · no report received yet · Enter: install, repair or r… │
 │   OpenCode · CLI not found · hooks not set up · no report received yet · Enter: install, repai… │
-│   Install /skills · 27 VibeConsole skills → ~/.claude/skills and ~/.agents/skills · not instal… │
+│   Install /skills · 28 VibeConsole skills → ~/.claude/skills and ~/.agents/skills · not instal… │
 │   Default agent directory · not set (tmux default)                                              │
 │   tmux and Rex agents pop up · off (they stay in the background)                                │
 │   My tmux agents are shown in · not set (answering, A needs a 1 s hold)                         │

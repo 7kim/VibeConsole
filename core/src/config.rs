@@ -346,8 +346,13 @@ fn save_with(
     // v7.9 ticket 173: another process's change is never saved over, nor taken in by a save
     // that loaded it first.
     // A folder with no config file left has nothing to lose.
-    // ponytail: checked in this process only; another process saving between this check and
-    // the renames below still wins the race. A flock on the folder if that is ever seen.
+    // v9 ticket 105: another VibeConsole process saves only before or after this one. Without
+    // the lock (no runtime folder) the check below still catches all but the same instant.
+    let lock = crate::status::state_dir().ok().and_then(|state| {
+        fs::create_dir_all(&state).ok()?;
+        let lock = fs::File::create(state.join("config-save.lock")).ok()?;
+        lock.lock().ok().map(|()| lock)
+    });
     let mut known = KNOWN.lock().map_err(|_| "file I/O: config lock poisoned")?;
     let disk = on_disk(dir)?;
     if disk.iter().any(Option::is_some) && known.get(dir).is_some_and(|text| *text != disk) {
@@ -366,6 +371,7 @@ fn save_with(
     write_all(dir, &files, history.map(|renames| (&*step, renames)))?;
     known.insert(dir.to_path_buf(), now);
     drop(known);
+    drop(lock);
     // v7.9 ticket 52: counted only once every file is in place (a refused save isn't).
     if let Ok(mut saves) = SAVES.lock() {
         *saves.entry(dir.to_path_buf()).or_default() += 1;
@@ -417,6 +423,61 @@ pub fn saved_here(path: &Path) -> bool {
     let Ok(dir) = folder(path) else { return false };
     let Ok(disk) = on_disk(dir) else { return false };
     KNOWN.lock().ok().is_some_and(|k| k.get(dir) == Some(&disk))
+}
+
+/// v9 ticket 105: `vibeconsole agent-add` and its kin save beside a running session. They leave
+/// the marks of the files before and after, so that the session takes in exactly that change by
+/// itself; any other change made outside it still waits for Reload.
+pub fn save_beside_a_session(path: &Path, config: &Config) -> Result<()> {
+    let dir = folder(path)?;
+    let mark_of = |dir: &Path| {
+        let known = KNOWN.lock().map_err(|_| "file I/O: config lock poisoned")?;
+        Ok::<_, Box<dyn std::error::Error>>(known.get(dir).map(mark))
+    };
+    let before = mark_of(dir)?;
+    save(path, config)?;
+    let (Some(before), Some(after)) = (before, mark_of(dir)?) else {
+        return Ok(());
+    };
+    let mut marks = agent_changes(dir);
+    if marks.last() != Some(&before) {
+        marks = vec![before];
+    }
+    marks.push(after);
+    // Saved either way: without the marks the session asks for a Reload, as for any other change.
+    let _ = crate::status::state_dir().and_then(|state| {
+        fs::create_dir_all(&state)?;
+        crate::actions::write_atomic(&state.join(changes_file(dir)), &(marks.join("\n") + "\n"))
+    });
+    Ok(())
+}
+/// One file for each config folder: a try-out's must not end the real one's marks.
+fn changes_file(dir: &Path) -> String {
+    format!("config-changes-{}", mark(dir))
+}
+fn agent_changes(dir: &Path) -> Vec<String> {
+    let text = crate::status::state_dir()
+        .and_then(|state| Ok(fs::read_to_string(state.join(changes_file(dir)))?))
+        .unwrap_or_default();
+    text.lines().map(str::to_owned).collect()
+}
+fn mark(what: impl std::hash::Hash) -> String {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+/// Whether the files on disk are what this process knows plus changes of
+/// [`save_beside_a_session`], and nothing else. The disk is read only when there may be one.
+pub fn only_agents_changed(path: &Path) -> bool {
+    let Ok(dir) = folder(path) else { return false };
+    let marks = agent_changes(dir);
+    let Some(last) = marks.last() else {
+        return false;
+    };
+    let known = (KNOWN.lock().ok()).and_then(|known| known.get(dir).map(mark));
+    known.is_some_and(|known| known != *last && marks.contains(&known))
+        && on_disk(dir).is_ok_and(|disk| mark(&disk) == *last)
 }
 
 /// One history step: the text each changed file had before. A file that didn't exist yet
@@ -793,6 +854,42 @@ pub fn preset_files(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     files.sort();
     files
+}
+/// v7.9 ticket 56: each saved preset whose mappings `names`, with its uses, and each preset
+/// that can't be read, as unreadable. Presets are only read, never changed. Ticket 105: only
+/// what loading brings in (`apply_preset`: mappings and app profiles), never a preset's own
+/// saved sequences. Ticket 181: but with `config`'s (the main config's) sequences, which loading
+/// keeps, so a control running one the delete empties is listed; those sequences' own steps
+/// are the main config's uses, listed once under "Used by", never under a preset. Ticket 308:
+/// `program`, the verified program, names a preset's pads as it does the main config's.
+pub fn preset_uses(
+    path: &Path,
+    config: &Config,
+    program: Option<&(mappings::Context, crate::feedback::Payload)>,
+    names: &dyn Fn(&crate::actions::Action) -> bool,
+) -> Vec<String> {
+    let dir = path.with_file_name("presets");
+    let mut main = config.clone();
+    main.mappings.clear();
+    main.profiles.clear();
+    let own = mappings::uses_of(&main, program, names);
+    let mut found = Vec::new();
+    for file in preset_files(&dir) {
+        let name = preset_name(&file);
+        match mappings::load_config(&dir.join(&file)) {
+            Ok(mut preset) => {
+                preset.sequences = config.sequences.clone();
+                preset.step_sequences = config.step_sequences.clone();
+                let mut uses = mappings::uses_of(&preset, program, names);
+                uses.retain(|used| !own.contains(used));
+                if !uses.is_empty() {
+                    found.push(format!("preset {name}: {}", uses.join(", ")));
+                }
+            }
+            Err(_) => found.push(format!("preset {name}: unreadable")),
+        }
+    }
+    found
 }
 /// Files with their new text.
 type Texts = Vec<(PathBuf, String)>;

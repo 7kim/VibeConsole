@@ -1,3 +1,4 @@
+mod agent_change;
 mod cli;
 mod config_command;
 mod control_socket;
@@ -105,6 +106,18 @@ fn help(color: bool) -> String {
                 (
                     "skill-add",
                     "[--save] <file>  Check a skill an agent wrote for you and show it; --save saves it (each shell command needs your yes)".into(),
+                ),
+                (
+                    "agent-add",
+                    "[--save] --bot <name> | --self  Add an Orca bot, or the agent session it runs in, as an agent: shows the change, saves on a yes or with --save (--name <agent> names it)".into(),
+                ),
+                (
+                    "agent-rename",
+                    "[--save] <agent> <new name>  Rename an agent everywhere it is used, in one save".into(),
+                ),
+                (
+                    "agent-remove",
+                    "[--save] <agent> [--clear | --move-to <agent>]  Remove an agent; lists what uses it, then clears or moves that".into(),
                 ),
                 (
                     "uninstall",
@@ -365,6 +378,19 @@ fn main() -> Result<()> {
         Command::SkillAdd(Words { words }) => {
             plain_output();
             skills::command(&words)
+        }
+        // v9 ticket 105: the vibeconsole-add-agent skill runs these; the same.
+        Command::AgentAdd(Words { words }) => {
+            plain_output();
+            agent_change::command("agent-add", &words)
+        }
+        Command::AgentRename(Words { words }) => {
+            plain_output();
+            agent_change::command("agent-rename", &words)
+        }
+        Command::AgentRemove(Words { words }) => {
+            plain_output();
+            agent_change::command("agent-remove", &words)
         }
         // v7.7 ticket 162: Claude Code runs it for its status line; nothing else is opened.
         Command::Statusline(_) => runtime::statusline(),
@@ -846,6 +872,7 @@ mod tests {
         // The skills (the hub, the focused ones, one per Ask since ticket 184), each a name, a "Use when" description, and links that resolve.
         let want = [
             "vibeconsole",
+            "vibeconsole-add-agent",
             "vibeconsole-add-controller",
             "vibeconsole-agents",
             "vibeconsole-ask-about",

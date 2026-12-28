@@ -346,6 +346,8 @@ pub const DEFAULT_AGENT_SWITCH: usize = 18 * ROWS;
 pub const INSTALL_AGENT: usize = 19 * ROWS;
 /// v9 ticket 97: 0 AI › Create a skill.
 pub const CREATE_SKILL: usize = 20 * ROWS;
+/// v9 ticket 105: 0 AI › Add, rename or remove an agent.
+pub const AGENT_CHANGE: usize = 24 * ROWS;
 /// v9 ticket 18: 9 Insights › What do you know about me?
 pub const ASK_REPORT: usize = 23 * ROWS;
 /// v9 ticket 98: 0 AI › Your skills, one row each, and the deleted ones.
@@ -711,6 +713,8 @@ pub enum AskKind {
     Mappings,
     SetupAgents,
     MapAgents,
+    /// v9 ticket 105: add, rename or remove an agent.
+    AgentChange,
     Prompt,
     Sequence,
     Preset,
@@ -723,11 +727,12 @@ pub enum AskKind {
     /// v9 ticket 18: What do you know about me?
     Report,
 }
-pub const ASK_SKILL_ROWS: [(&str, AskKind); 14] = [
+pub const ASK_SKILL_ROWS: [(&str, AskKind); 15] = [
     ("Ask for a profile", AskKind::Profile),
     ("Ask for mappings", AskKind::Mappings),
     ("Ask to set up agents", AskKind::SetupAgents),
     ("Ask to map agents", AskKind::MapAgents),
+    ("Add, rename or remove an agent", AskKind::AgentChange),
     ("Ask for a prompt", AskKind::Prompt),
     ("Ask for a prompt sequence", AskKind::Sequence),
     ("Ask for a preset", AskKind::Preset),
@@ -746,6 +751,7 @@ pub fn skill_name(kind: AskKind) -> &'static str {
         AskKind::Mappings => "vibeconsole-ask-mappings",
         AskKind::SetupAgents => "vibeconsole-ask-setup-agents",
         AskKind::MapAgents => "vibeconsole-ask-map-agents",
+        AskKind::AgentChange => "vibeconsole-add-agent",
         AskKind::Prompt => "vibeconsole-ask-prompt",
         AskKind::Sequence => "vibeconsole-ask-sequence",
         AskKind::Preset => "vibeconsole-ask-preset",
@@ -1317,6 +1323,7 @@ pub fn ask_kind(block: usize) -> Option<AskKind> {
         ASK_MAPPINGS => AskKind::Mappings,
         ASK_SETUP_AGENTS => AskKind::SetupAgents,
         ASK_MAP_AGENTS => AskKind::MapAgents,
+        AGENT_CHANGE => AskKind::AgentChange,
         ASK_PROMPT => AskKind::Prompt,
         ASK_SEQUENCE => AskKind::Sequence,
         ASK_PRESET => AskKind::Preset,
@@ -2087,6 +2094,11 @@ impl Pages {
                             "Ask {agent} to map agents… · jump buttons, octave lights, needs-me"
                         ),
                         Some(ASK_MAP_AGENTS),
+                    ),
+                    one(
+                        "Add, rename or remove an agent… · say it, such as \"add the Bug investigation bot\""
+                            .into(),
+                        Some(AGENT_CHANGE),
                     ),
                     one(
                         format!("Ask {agent} for a prompt… · asks what you need, then writes it"),

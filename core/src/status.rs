@@ -902,7 +902,7 @@ pub(crate) fn hidden(c: char) -> bool {
         || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 /// A program's words, safe to show: no control or invisible formatting characters, 200 at most.
-pub(crate) fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let clean = words.chars().filter(|c| !hidden(*c));
     clean.take(200).collect::<String>().trim().to_owned()
@@ -1642,6 +1642,38 @@ fn own_terminal(agent: &crate::mappings::Agent) -> bool {
             true => crate::rex::ours(leader, &agent.window) == Some(true),
             false => agent.host.backend().named && crate::herdr::hook_is_in(&agent.window),
         }
+}
+
+/// v9 ticket 105: the agent session this process was started from, as far as it can be told.
+#[derive(Clone, Debug, Default)]
+pub struct Me {
+    /// The agent of VibeConsole's it already is.
+    pub agent: Option<String>,
+    /// The program it runs (`claude`); "": no agent program started this process.
+    pub kind: &'static str,
+    /// Its own pane in Orca.
+    pub pane: Option<String>,
+}
+impl Me {
+    pub fn find(config: &crate::mappings::Config) -> Self {
+        let (pid, kind) = agent_process();
+        // An agent program with no terminal, such as Codex's shared server, keeps the variables of
+        // whoever started it; so does all that runs in a tmux, herdr or Rex started in a pane.
+        let own = process::terminal_leader(pid).is_some();
+        let nested = ["TMUX_PANE", "HC_TERMINAL_ID", "REX_BLOCK"];
+        let nested = nested.iter().any(|name| std::env::var_os(name).is_some());
+        let named = std::env::var(AGENT_ENV).ok();
+        let agent = (config.agents.iter()).find(|a| named.as_ref() == Some(&a.name));
+        let agent = agent
+            .filter(|a| own_window(pane_window().as_deref(), &a.window) || own_terminal(a))
+            .map(|a| a.name.clone());
+        let pane = std::env::var("ORCA_AGENT_PANE").ok();
+        Self {
+            agent,
+            kind,
+            pane: pane.filter(|pane| own && !nested && valid_pane(pane)),
+        }
+    }
 }
 
 /// v9 ticket 184: how long a finished agent says so, also while its terminal is used.

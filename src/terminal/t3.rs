@@ -168,15 +168,7 @@ pub(super) fn keep_thread(
     old: &mappings::Agent,
     new: Option<(&str, mappings::Host)>,
 ) -> Result<()> {
-    let kept = match new {
-        Some((name, host)) if host == mappings::Host::T3 && host == old.host => {
-            match name == old.name {
-                true => Ok(()),
-                false => vibeconsole_core::t3::rename(&old.name, name),
-            }
-        }
-        _ => vibeconsole_core::t3::forget(&old.name),
-    };
+    let kept = vibeconsole_core::t3::follow(old, new);
     if let Err(error) = kept {
         let error = stage(Stage::FileIo)(error);
         choose(

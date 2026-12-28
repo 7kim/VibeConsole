@@ -1141,6 +1141,41 @@ impl Action {
             _ => Vec::new(),
         }
     }
+    /// The one agent this action itself sends to, dictates to or sets (v9 ticket 105); those in
+    /// its steps and zones are their own.
+    pub(crate) fn own_agent_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::TellAgent { agent, .. }
+            | Self::DictatedPrompt { agent, .. }
+            | Self::AgentKnob { agent, .. }
+            | Self::Prompt {
+                target: Target::Agent(agent),
+                ..
+            }
+            | Self::PromptOwn {
+                target: Target::Agent(agent),
+                ..
+            } => Some(agent),
+            _ => None,
+        }
+    }
+    /// `change` on this action, then on each one in its zones and steps.
+    pub(crate) fn each_mut(&mut self, change: &mut dyn FnMut(&mut Self)) {
+        change(self);
+        match self {
+            Self::Choice(inner) | Self::PromptSequence(inner) => {
+                inner.iter_mut().for_each(|action| action.each_mut(change));
+            }
+            Self::Sequence(steps) | Self::PressSequence(steps) => {
+                for step in steps {
+                    if let Step::Do(action) = step {
+                        action.each_mut(change);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     /// v9 ticket 98: the texts sequence steps keep of their own ([`Self::PromptOwn`]).
     pub fn own_prompt_texts(&self) -> Vec<&str> {
         match self {
@@ -9802,7 +9837,10 @@ mod tests {
         // The filled prompt's own file is gone once sent.
         let runtime = crate::status::state_dir().unwrap();
         assert!(runtime.starts_with(&root));
-        assert_eq!(fs::read_dir(&runtime).map(|d| d.count()).unwrap_or(0), 0);
+        let left = fs::read_dir(&runtime).into_iter().flatten().flatten();
+        let left = left.map(|entry| entry.file_name());
+        let left = left.filter(|name| name != "config-save.lock"); // the test saved a config
+        assert_eq!(left.collect::<Vec<_>>(), [""; 0]);
         drop(_stand_in);
         fs::remove_dir_all(root).unwrap();
     }

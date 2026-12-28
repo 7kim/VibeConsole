@@ -41,6 +41,9 @@ pub enum Command {
     #[command(flatten)]
     Setup(Setup),
     SkillAdd(Words),
+    AgentAdd(Words),
+    AgentRename(Words),
+    AgentRemove(Words),
     Config(Word),
     UinputAccess(Word),
     Describe,

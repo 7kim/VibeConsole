@@ -1,4 +1,5 @@
 mod agent_buttons;
+mod change_agents;
 mod change_input;
 mod crash;
 mod detect;
@@ -55,7 +56,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use vibeconsole_core::config::{PROGRAM, preset_files, preset_name};
+use vibeconsole_core::config::{PROGRAM, preset_files, preset_name, preset_uses};
 use vibeconsole_core::session::agents::*;
 use vibeconsole_core::session::changes::{
     PromptEdit, PromptMove, Switch, pick_theme, set_star, switch,
@@ -8030,6 +8031,7 @@ impl Terminal {
         }
         if self.status_at.elapsed() >= STATUS_EVERY {
             self.status_at = Instant::now();
+            self.take_in_agents();
             self.ask_refresh();
             self.refresh_agent_states();
             self.probe_status();
@@ -10879,7 +10881,7 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 /// One row of the Agents list (v7.7 ticket 152: also a row of 3 Agents): agent `index`,
 /// then Add agent, each agent tool's hooks (`status::TOOLS`), Status lights, Prompts.
 fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
-    let mut config = mappings::load_config(path)?;
+    let config = mappings::load_config(path)?;
     let lights = config.agents.len() + crate::status::TOOLS.len() + 1;
     if index == lights + 1 {
         prompts_menu(ui, path)?;
@@ -10936,25 +10938,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     match (own_row(ui, existing.as_ref())?, &existing) {
         (AgentDo::Edit, _) => {}
         (AgentDo::Remove, _) => {
-            if question(
-                ui,
-                "Remove this agent? Its prompt mappings become invalid.",
-                &strings(&["Cancel", "Remove"]),
-            )? == Some(1)
-            {
-                let removed = config.agents.remove(index);
-                // v7.8 ticket 28: its devices go back to every agent, in the same save.
-                for follows in &mut config.device_lights.follows {
-                    if follows.as_deref() == Some(removed.name.as_str()) {
-                        *follows = None;
-                    }
-                }
-                match mappings::save_config(path, &config) {
-                    Err(error) => not_saved(ui, &error)?,
-                    Ok(()) => t3::keep_thread(ui, &removed, None)?,
-                }
-            }
-            return Ok(());
+            let name = &config.agents[index].name;
+            return change_agents::remove(ui, path, name, "");
         }
         (AgentDo::Session, _) => return choose_orca_session(ui, path, index, true),
         (AgentDo::LastReply, Some(agent)) => return t3::agent_row(ui, &agent.name, false),
@@ -11100,13 +11085,10 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 agent.session.clone_from(&bot);
             }
             if let Some(old) = &existing {
-                // v7.8 ticket 28: a rename keeps the devices that follow it, in the same save.
-                for follows in &mut config.device_lights.follows {
-                    if follows.as_deref() == Some(old.name.as_str()) {
-                        *follows = Some(agent.name.clone());
-                    }
+                // v9 ticket 105: whatever names it follows, in the same save.
+                if old.name != name {
+                    config.rename_agent(&old.name, &name);
                 }
-                config.rename_jumps(&old.name, &agent.name);
                 config.agents[index] = agent;
             } else {
                 config.agents.push(agent);
@@ -12216,43 +12198,6 @@ fn pick_app(ui: &mut impl Ui) -> Result<Option<String>> {
         .map(Some)
         .ok_or_else(|| "validation: that app has no desktop ID".into())
 }
-/// v7.9 ticket 56: each saved preset whose mappings `names`, with its uses, and each preset
-/// that can't be read, as unreadable. Presets are only read, never changed. Ticket 105: only
-/// what loading brings in (`apply_preset`: mappings and app profiles), never a preset's own
-/// saved sequences. Ticket 181: but with `config`'s (the main config's) sequences, which loading
-/// keeps, so a control running one the delete empties is listed; those sequences' own steps
-/// are the main config's uses, listed once under "Used by", never under a preset. Ticket 308:
-/// `program`, the verified program, names a preset's pads as it does the main config's.
-fn preset_uses(
-    path: &Path,
-    config: &mappings::Config,
-    program: Option<&(crate::mappings::Context, crate::feedback::Payload)>,
-    names: &dyn Fn(&crate::actions::Action) -> bool,
-) -> Vec<String> {
-    let dir = beside(path, "presets");
-    let mut main = config.clone();
-    main.mappings.clear();
-    main.profiles.clear();
-    let own = mappings::uses_of(&main, program, names);
-    let mut found = Vec::new();
-    for file in preset_files(&dir) {
-        let name = preset_name(&file);
-        match mappings::load_config(&dir.join(&file)) {
-            Ok(mut preset) => {
-                preset.sequences = config.sequences.clone();
-                preset.step_sequences = config.step_sequences.clone();
-                let mut uses = mappings::uses_of(&preset, program, names);
-                uses.retain(|used| !own.contains(used));
-                if !uses.is_empty() {
-                    found.push(format!("preset {name}: {}", uses.join(", ")));
-                }
-            }
-            Err(_) => found.push(format!("preset {name}: unreadable")),
-        }
-    }
-    found
-}
-
 /// Settings -> Presets (v7 tickets 25, 47): a program preset is the selected program's
 /// mappings and loads back into the selected program only; an all-programs preset is the
 /// whole setup (mappings, app profiles and their MIDI devices) and replaces it, keeping
@@ -12342,7 +12287,10 @@ fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     mappings::save_config(path, &next)?;
                     choose(
                         ui,
-                        &format!("Loaded {name} preset successfully"),
+                        &format!(
+                            "Loaded {name} preset successfully{}",
+                            change_agents::missing_in(&next)
+                        ),
                         &strings(&["Back"]),
                     )?;
                     Ok(())
@@ -12656,6 +12604,7 @@ fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
         AskKind::Improve => ask_improve(ui, ""),
         AskKind::CreateSkill => ask_create_skill(ui, path),
         AskKind::SetupAgents => ask_setup_agents(ui, path),
+        AskKind::AgentChange => change_agents::ask_agent_change(ui, path),
         AskKind::About => ask_about(ui, path),
         AskKind::Recommendations => ask_recommendations(ui, path),
         AskKind::Report => ask_report(ui, path),
@@ -21449,6 +21398,7 @@ fn dispatch_menu(
         return quit_command(ui, command == 21);
     }
     let was_running = ui.modes.wanted_run();
+    let _ = ui.follow_own_saves(path, current); // v9 ticket 105: agents taken in at the list
     // v7.7 ticket 243: this config's agents, for the labels (read-only peek).
     let agents = mappings::read_config(path).ok().map(|c| c.agents);
     let result = match command {

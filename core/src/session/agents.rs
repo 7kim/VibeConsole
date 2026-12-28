@@ -1549,9 +1549,15 @@ pub fn orca_live() -> Option<Vec<crate::status::OrcaSession>> {
     crate::status::orca_live_sessions(&orca_json(&["worktree", "ps", "--json"])?)
 }
 pub(crate) fn orca_json(args: &[&str]) -> Option<String> {
+    orca_json_within("2", args)
+}
+/// v9 ticket 105: `bot list` waits about 4 seconds for a paired computer that is off.
+pub const ORCA_ASKED: &str = "10";
+/// Orca's answer, when it comes within `seconds`.
+pub fn orca_json_within(seconds: &str, args: &[&str]) -> Option<String> {
     let program = crate::actions::orca_program().ok()?;
     let output = crate::program("timeout")
-        .args(["--kill-after=1", "2", &program])
+        .args(["--kill-after=1", seconds, &program])
         .args(args)
         .output()
         .ok()

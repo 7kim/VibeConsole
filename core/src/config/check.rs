@@ -182,6 +182,9 @@ impl Config {
                 out.push(format!("{owner}: {}", crate::projects::missing(project)));
             }
         }
+        for (owner, agent) in self.missing_agents() {
+            out.push(format!("{owner}: there is no agent {agent} in 3 Agents"));
+        }
         // From before v9 ticket 17: it still works, and wins over the project's in commands.
         for (name, _) in self.env.iter().chain(&self.vars) {
             if let Err(e) = crate::projects::variable_free(name) {
@@ -462,7 +465,7 @@ mod tests {
             mappings: vec![
                 keys(36, "F5"),
                 keys(37, "F6"),
-                act(38, "prompt:plan:focused:enter"),
+                act(38, "prompt:plan:@ctrl-v:enter"),
             ],
             ..Config::default()
         };
@@ -472,7 +475,7 @@ mod tests {
         assert_eq!(config.warnings(&prompts), Vec::<String>::new());
 
         config.mappings[1] = keys(37, "F5");
-        config.mappings.push(act(40, "prompt:gone:focused:enter"));
+        config.mappings.push(act(40, "prompt:gone:@ctrl-v:enter"));
         let command = |dir: &str| Action::Command {
             window: "w".into(),
             dir: dir.into(),
