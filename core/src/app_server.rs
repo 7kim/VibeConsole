@@ -34,7 +34,7 @@ pub fn thread_path(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("thread-{agent}"))
 }
 /// v7.9 ticket 151: what Live shows for an agent whose last turn failed, after its name.
-const TURN_FAILED: &str = "turn/completed: the turn failed";
+pub(crate) const TURN_FAILED: &str = "turn/completed: the turn failed";
 /// Marks the agent's last turn failed (only that: no agent text); its next turn/started, or
 /// the connection closing (not-running), removes it.
 fn failed_path(dir: &Path, agent: &str) -> PathBuf {

@@ -46,6 +46,11 @@ pub enum Command {
     Describe,
     CompareModes,
     WhatWorks,
+    NeedsMe,
+    CatchUp {
+        #[arg(long)]
+        today: bool,
+    },
     AgentEvent(Words),
     AgentStatus(Words),
     Statusline(Words),
@@ -206,6 +211,8 @@ pub fn refused(args: &[String]) -> Refused {
         "xbox-light-rule" | "xbox-driver-helper" => choose("install or remove"),
         "uinput-access" => choose("install"),
         "config" => Refused::Own(format!("config: {}", config_command::CHOOSE)),
+        "needs-me" => Refused::Own("needs-me takes no words".into()),
+        "catch-up" => Refused::Own("catch-up flags: --today".into()),
         "daemon" => Refused::Own("daemon flags: --feedback, --start-flow".into()),
         name if <Setup as Subcommand>::has_subcommand(name) => {
             Refused::Own("flags: doctor --all; startup-enable --feedback, --start-flow".into())

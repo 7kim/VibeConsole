@@ -68,7 +68,7 @@ pub fn started(agent: &str) -> Option<(String, String)> {
 }
 /// The agent's next prompt starts a new thread; the old one stays in T3 Code.
 pub fn forget(agent: &str) -> Result<()> {
-    for kind in ["thread", "seen"] {
+    for kind in ["thread", "seen", "joined"] {
         match std::fs::remove_file(file(kind, agent)?) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!("T3 thread file: {e}").into());
@@ -82,7 +82,7 @@ pub fn forget(agent: &str) -> Result<()> {
 /// A renamed agent keeps its thread.
 pub fn rename(old: &str, new: &str) -> Result<()> {
     forget(new)?;
-    for kind in ["thread", "seen"] {
+    for kind in ["thread", "seen", "joined"] {
         match std::fs::rename(file(kind, old)?, file(kind, new)?) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!("T3 thread file: {e}").into());
@@ -102,6 +102,17 @@ pub fn attended(agent: &str, run: &str) -> bool {
 }
 pub fn attend(agent: &str, run: &str) -> Result<()> {
     crate::actions::write_atomic(&file("seen", agent)?, run)
+}
+/// The hook session found to be the agent's `thread`: written down, so that another process, which
+/// didn't see both speak at once, knows it too.
+pub fn joined(agent: &str, thread: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file("joined", agent).ok()?).ok()?;
+    let (of, session) = text.split_once('\t')?;
+    (of == thread).then(|| session.to_owned())
+}
+pub fn join(agent: &str, thread: &str, session: &str) -> Result<()> {
+    let line = format!("{thread}\t{session}");
+    crate::actions::write_atomic(&file("joined", agent)?, &line)
 }
 fn program() -> Result<Command> {
     crate::installed("t3").map(crate::program).ok_or_else(|| {

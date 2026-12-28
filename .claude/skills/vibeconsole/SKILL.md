@@ -21,6 +21,8 @@ VibeConsole is a Rust terminal app that turns an Akai MPK mini 3 and Xbox contro
 | agent states and lights | `vibeconsole-agents`, `vibeconsole-lights` |
 | to change the code safely | `vibeconsole-safety-review`, `vibeconsole-hardware-test`, `vibeconsole-release` |
 | an answer to one of VibeConsole's 0 AI asks | its own `vibeconsole-ask-*` skill (one per Ask: profile, mappings, setup-agents, map-agents, prompt, sequence, preset, setup, family, about, improve, recommendations) |
+| to know which agent or bot waits on them ("what needs me?") | `vibeconsole-what-needs-me` |
+| a summary of what their agents did ("catch me up") | `vibeconsole-catch-me-up` |
 | a new skill for their agents ("make me a skill that…") | `vibeconsole-create-skill` |
 | to add a new controller (MIDI device or gamepad) | `vibeconsole-add-controller` |
 

@@ -145,29 +145,18 @@ struct Looked {
     /// v9 ticket 13: the agents whose window is there.
     there: Vec<String>,
 }
-/// What `tmux` says of `agents` (busy, finished, or with an old report): those whose window is gone, whose hooks
-/// can never report again, and the finished ones whose terminal you used since. None of them when it can't say.
+/// [`crate::status::tmux_says`], of these reports.
 fn to_clear(
     agents: Vec<TmuxAgent>,
     mut tmux: impl FnMut(&[&str]) -> vibeconsole_core::Result<(bool, String)>,
 ) -> Looked {
     let states = agents.iter().map(|a| a.agent.clone()).collect::<Vec<_>>();
-    let alive = (states.iter())
-        .map(|(_, w, _)| (w.as_str(), crate::actions::window_alive_by(w, &mut tmux)))
-        .collect::<BTreeMap<_, _>>();
-    let mut clear = crate::status::vanished(&states, |w| alive[w]);
-    if (states.iter()).any(|(_, _, state)| *state == AgentState::Finished) {
-        let used = crate::status::tmux_used(&mut tmux);
-        let finished = |name: &str| Some(agents.iter().find(|a| a.agent.0 == name)?.report?.1);
-        clear.extend(crate::status::attended(&states, &used, finished));
-    }
+    let finished = |name: &str| Some(agents.iter().find(|a| a.agent.0 == name)?.report?.1);
+    let (there, clear) = crate::status::tmux_says(&states, finished, &mut tmux);
     Looked {
-        there: (states.iter())
-            .filter(|(_, w, _)| alive[w.as_str()] == Some(true))
-            .map(|(name, ..)| name.clone())
-            .collect(),
+        there,
         clear: (agents.iter())
-            .filter(|a| clear.contains(&a.agent.0.as_str()))
+            .filter(|a| clear.contains(&a.agent.0))
             .cloned()
             .collect(),
         asked: agents,
@@ -291,16 +280,10 @@ impl Terminal {
     /// whose states were read just now.
     pub(super) fn follow_tmux_agents(&mut self) {
         let now = self.clock.now();
-        let old = |agent: &str| {
-            crate::status::report_age(agent).is_some_and(|age| age >= self.agents.stale_after)
-        };
-        let mut agents = (self.agents.states.iter().zip(&self.agents.places))
-            .filter(|((name, _, state), (host, _))| {
-                host.backend().windows && (state.is_busy() || old(name))
-            })
-            .map(|(agent, _)| TmuxAgent {
+        let mut agents = (self.agents.ask_tmux_about().into_iter())
+            .map(|agent| TmuxAgent {
                 report: crate::status::report_mark(&agent.0),
-                agent: agent.clone(),
+                agent,
             })
             .collect::<Vec<_>>();
         self.refresh

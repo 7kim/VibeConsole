@@ -22,6 +22,7 @@ pub mod listen_probe;
 pub mod mappings;
 pub mod midi;
 pub mod motion;
+pub mod needs;
 pub mod numbers;
 pub mod passwords;
 pub mod projects;

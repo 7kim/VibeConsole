@@ -426,3 +426,120 @@ fn a_listed_bots_own_chat_is_no_row_of_its_folder() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 107: `vibeconsole needs-me` says of every agent what 3 Agents shows, in every state.
+#[test]
+fn the_list_of_what_needs_you_agrees_with_the_agents_page_in_every_state() {
+    use mappings::Host;
+    let (dir, mut ui, path) = no_agents("needs-agree");
+    let (list, mut ps) = recorded();
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    ps["result"]["worktrees"][3]["agents"][0]["updatedAt"] = now.into();
+    ps["result"]["worktrees"][0]["agents"][0]["conversationName"] = "Login page".into();
+    ps["result"]["worktrees"][0]["agents"][0]["orcaSessionId"] = "s-own".into();
+    let mut odd = ps["result"]["worktrees"][0]["agents"][0].clone();
+    odd["agentType"] = "codex".into();
+    odd["paneKey"] = "tab:odd".into();
+    odd["state"] = "dreaming".into();
+    ps["result"]["worktrees"][0]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(odd);
+    let agent = |name: &str, launch: &str, host, session: Option<&str>| {
+        let mut agent = mappings::Agent::new(name, launch, name).unwrap();
+        (agent.host, agent.session) = (host, session.map(Into::into));
+        agent
+    };
+    let mut elsewhere = agent("agree-elsewhere", "claude", Host::Orca, None);
+    elsewhere.project = Some("other".into());
+    let mut config = mappings::load_config(&path).unwrap();
+    config.projects = vec![vibeconsole_core::projects::Project::new(
+        "other",
+        dir.to_str().unwrap(),
+    )];
+    config.agents = vec![
+        agent("agree-own", "claude", Host::Orca, None),
+        agent("agree-odd", "codex", Host::Orca, None),
+        agent("agree-ended", "claude", Host::Orca, Some("gone-session")),
+        elsewhere,
+        agent("agree-idle", "claude", Host::OrcaBot, Some("b-idle")),
+        agent("agree-working", "claude", Host::OrcaBot, Some("b-working")),
+        agent(
+            "agree-finished",
+            "claude",
+            Host::OrcaBot,
+            Some("b-finished"),
+        ),
+        agent("agree-paused", "claude", Host::OrcaBot, Some("b-paused")),
+        agent("agree-gone", "claude", Host::OrcaBot, Some("b-deleted")),
+        agent("agree-input", "claude", Host::Tmux, None),
+        agent("agree-decision", "claude", Host::Tmux, None),
+        agent("agree-off", "claude", Host::Tmux, None),
+    ];
+    mappings::save_config(&path, &config).unwrap();
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    // The younger question first in the list of agents: the older one still comes first.
+    crate::status::write("agree-input", AgentState::NeedsInput).unwrap();
+    crate::status::write("agree-decision", AgentState::NeedsDecision).unwrap();
+    super::agent_state::aged("agent-agree-decision", 5);
+
+    // 3 Agents, with Orca's replies and a tmux that can't be asked.
+    ui.refresh_agent_states();
+    let live = crate::status::orca_live_sessions(&ps.to_string());
+    let known = vibeconsole_core::bots::read(&list.to_string(), Some(&ps.to_string()));
+    ui.agents.hear_bots(&config, || known);
+    let hosted = ui.agents.hear(&config, || live, &mut ui.lights);
+    ui.agents.read(&config, &ui.lights);
+    ui.agents.settle(&hosted, &ui.lights, |_| None);
+
+    let orca = |args: &[&str]| match args[0] {
+        "bot" => Some(list.to_string()),
+        _ => Some(ps.to_string()),
+    };
+    let look =
+        |orca| vibeconsole_core::needs::Seen::look(config.clone(), orca, &mut |_| Err("no".into()));
+    let seen = look(&orca);
+    let text = seen.needs();
+    let mut states = Vec::new();
+    for row in ui.agent_rows() {
+        let line = format!("- {} · ", row.name);
+        let line = text.lines().find(|l| l.starts_with(&line));
+        let line = line.unwrap_or_else(|| panic!("{}: {text}", row.name));
+        let page = &said(&ui, &row.name)[1];
+        assert!(line.contains(&format!(" · {page}")), "{page}: {line}");
+        states.push(row.state);
+    }
+    for state in AgentState::ALL {
+        assert!(states.contains(&state), "no agent is {state}: {text}");
+    }
+    let place = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}: {text}"));
+    assert!(
+        [
+            "Waits on you:\n- agree-decision · tmux claude · ",
+            "- agree-input",
+            "Finished:\n- agree-finished",
+            "Paused:\n- agree-paused",
+            "Unknown:\n- agree-odd",
+            "Working:\n",
+            "At rest or not there:\n",
+        ]
+        .map(place)
+        .is_sorted(),
+        "{text}"
+    );
+    assert!(place("DECISION · 5 min ago") < place("NEEDS INPUT"));
+    assert!(
+        text.contains("WORKING") && text.contains("\"Login page\""),
+        "{text}"
+    );
+
+    // Without Orca its agents are unknown, and it is said.
+    let text = look(&|_| None).needs();
+    assert!(
+        text.contains("- agree-working · Orca bot claude · — · STATUS UNKNOWN"),
+        "{text}"
+    );
+    assert!(text.contains("Orca gave no usable answer"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

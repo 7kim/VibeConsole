@@ -896,12 +896,13 @@ pub(crate) fn signal_of(
         from: Source::Signal,
     })
 }
+/// A character you couldn't see.
+pub(crate) fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
 /// A program's words, safe to show: no control or invisible formatting characters, 200 at most.
 pub(crate) fn one_line(text: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-    };
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let clean = words.chars().filter(|c| !hidden(*c));
     clean.take(200).collect::<String>().trim().to_owned()
@@ -1039,12 +1040,7 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
             }
             // v9 ticket 152: Orca says "done" for an idle signal too. One that began with that
             // very signal, with no outcome or last words, is an agent at rest: no turn finished.
-            let (main, said) = (&agent["mainAgent"], &agent["programStatus"]);
-            let rests = said["state"] == "idle"
-                && said["observedAt"].is_u64()
-                && main["stateStartedAt"] == said["observedAt"]
-                && main["outcome"].is_null()
-                && agent["lastAssistantMessage"].is_null();
+            let (rests, said) = (orca_rests(agent), &agent["programStatus"]);
             sessions.push(OrcaSession {
                 kind: kind.into(),
                 workspace: workspace.into(),
@@ -1066,6 +1062,16 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
         }
     }
     Some(sessions)
+}
+
+/// Whether an agent Orca calls done only came to rest.
+pub(crate) fn orca_rests(agent: &serde_json::Value) -> bool {
+    let (main, said) = (&agent["mainAgent"], &agent["programStatus"]);
+    said["state"] == "idle"
+        && said["observedAt"].is_u64()
+        && main["stateStartedAt"] == said["observedAt"]
+        && main["outcome"].is_null()
+        && agent["lastAssistantMessage"].is_null()
 }
 
 /// Orca's own words (and ours) for a state; None for one it adds later.
@@ -1090,11 +1096,7 @@ pub fn hook_sessions(limit: std::time::Duration) -> Vec<Session> {
 /// The last `herdr agent list` answer, refreshed on a background thread (2 s at most each),
 /// so a slow herdr never stalls the session loop; empty when herdr isn't installed.
 fn herdr_list() -> String {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
-    static LAST: Mutex<String> = Mutex::new(String::new());
+    use std::sync::atomic::{AtomicBool, Ordering};
     static ASKING: AtomicBool = AtomicBool::new(false);
     if !crate::actions::on_path("herdr") {
         return String::new();
@@ -1105,14 +1107,52 @@ fn herdr_list() -> String {
                 .args(["2", "herdr", "agent", "list"])
                 .output()
                 .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = answer;
+                .and_then(|o| herdr_said(&o));
+            *HERDR.lock().unwrap_or_else(|e| e.into_inner()) = answer;
             ASKING.store(false, Ordering::Release);
         });
     }
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let last = HERDR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    last.unwrap_or_default()
+}
+/// The list in herdr's answer. None: it hung, and `timeout` ended it. Any other failure lists
+/// nothing, as when its server doesn't run.
+fn herdr_said(output: &std::process::Output) -> Option<String> {
+    match output.status.code() {
+        Some(0) => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Some(124) | None => None,
+        Some(_) => Some(String::new()),
+    }
+}
+static HERDR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Whether herdr has answered since the start, or isn't there to. Asks it.
+pub(crate) fn herdr_heard() -> bool {
+    if crate::herdr::core() {
+        return crate::herdr::seen("").is_some();
+    }
+    herdr_list();
+    !crate::actions::on_path("herdr") || HERDR.lock().is_ok_and(|last| last.is_some())
+}
+/// What `tmux` says of `agents` (busy, finished, or with an old report): those whose window is
+/// there; then those now at rest: their window is gone, so their hooks can never report again, or
+/// they had `finished` and you used their terminal since. None of those when it can't say.
+pub fn tmux_says(
+    agents: &[(String, String, AgentState)],
+    finished: impl Fn(&str) -> Option<std::time::SystemTime>,
+    tmux: crate::actions::Tmux,
+) -> (Vec<String>, Vec<String>) {
+    let alive = (agents.iter())
+        .map(|(_, w, _)| (w.as_str(), crate::actions::window_alive_by(w, tmux)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut rest = vanished(agents, |w| alive[w]);
+    if (agents.iter()).any(|(_, _, state)| *state == AgentState::Finished) {
+        rest.extend(attended(agents, &tmux_used(tmux), finished));
+    }
+    let there = agents.iter().filter(|a| alive[a.1.as_str()] == Some(true));
+    (
+        there.map(|(name, ..)| name.clone()).collect(),
+        rest.into_iter().map(Into::into).collect(),
+    )
 }
 /// v9 ticket 13: herdr's word for agent `name`'s state in its last answer (`unknown` too);
 /// None: it doesn't list it.
@@ -3364,6 +3404,19 @@ fn hooks(tool: Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::AgentState::{Finished, Idle, NeedsDecision, NeedsInput, NotRunning, Thinking};
+    /// v9 ticket 107: a herdr that hangs isn't one with no agents.
+    #[test]
+    fn a_herdr_that_hangs_has_not_answered() {
+        for (ends, says) in [
+            ("echo '[]'", Some("[]\n")),
+            ("exit 1", Some("")),
+            ("exit 124", None),
+            ("kill -9 $$", None),
+        ] {
+            let output = std::process::Command::new("sh").args(["-c", ends]).output();
+            assert_eq!(herdr_said(&output.unwrap()).as_deref(), says, "{ends}");
+        }
+    }
     /// Every state and spoken switch reads back from its own word and from no other; a
     /// reported word must be one of `STATES`, with the hooks' `ended` read as idle.
     #[test]

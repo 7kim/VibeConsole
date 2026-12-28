@@ -438,7 +438,7 @@ impl Agents {
                     (None, Some((.., folder))) => folder.clone(),
                     _ => real(&started_in),
                 };
-                Some((server, id, folder, seen))
+                Some((server, id, folder, seen, a.name.clone()))
             })
             .collect::<Vec<_>>();
         self.t3_sessions
@@ -446,14 +446,15 @@ impl Agents {
         let Ok(dir) = crate::status::state_dir() else {
             return;
         };
-        for (server, id, folder, seen) in &agents {
-            if agents.iter().filter(|(_, _, f, _)| f == folder).count() != 1 {
+        for (server, id, folder, seen, agent) in &agents {
+            if agents.iter().filter(|(_, _, f, ..)| f == folder).count() != 1 {
                 continue;
             }
             let own = self
                 .t3_sessions
                 .get(id)
-                .map(|(session, ..)| session.clone());
+                .map(|(session, ..)| session.clone())
+                .or_else(|| crate::t3::joined(agent, id));
             // Those T3 Code runs there, and those that may be. Its own may have moved on (`cd`).
             let there = (sessions.iter().enumerate())
                 .filter(|(_, s)| own.as_ref() == Some(&s.id) || real(&s.cwd) == *folder)
@@ -491,6 +492,10 @@ impl Agents {
             // One in an Orca pane is Orca's to tell.
             if joins && session.pane.is_none() {
                 let session = sessions.remove(at);
+                if !known {
+                    // Not written: only another process may show two rows.
+                    let _ = crate::t3::join(agent, id, &session.id);
+                }
                 (self.t3_sessions).insert(id.clone(), (session.id, session.kind, folder.clone()));
             }
         }
@@ -558,6 +563,17 @@ impl Agents {
                 (a.name.clone(), a.window.clone(), state)
             })
             .collect();
+    }
+    /// The tmux agents whose window is asked about: those that are busy or have an old report.
+    pub fn ask_tmux_about(&self) -> Vec<Known> {
+        let old =
+            |name: &str| crate::status::report_age(name).is_some_and(|age| age >= self.stale_after);
+        (self.states.iter().zip(&self.places))
+            .filter(|((name, _, state), (host, _))| {
+                host.backend().windows && (state.is_busy() || old(name))
+            })
+            .map(|(agent, _)| agent.clone())
+            .collect()
     }
     /// v7.7 ticket 161: what was tracked, seen at `now`: the wait and the last hour.
     pub fn rows_at(&self, now: Instant, lights: &Lights) -> Vec<AgentRow> {
@@ -1532,7 +1548,7 @@ impl<T> OrcaKnown<T> {
 pub fn orca_live() -> Option<Vec<crate::status::OrcaSession>> {
     crate::status::orca_live_sessions(&orca_json(&["worktree", "ps", "--json"])?)
 }
-fn orca_json(args: &[&str]) -> Option<String> {
+pub(crate) fn orca_json(args: &[&str]) -> Option<String> {
     let program = crate::actions::orca_program().ok()?;
     let output = crate::program("timeout")
         .args(["--kill-after=1", "2", &program])

@@ -47,7 +47,7 @@ fn help(color: bool) -> String {
         }
     };
     let states = status::STATES.map(status::AgentState::as_str).join("|");
-    let sections: [(&str, Vec<(&str, String)>); 6] = [
+    let sections: [(&str, Vec<(&str, String)>); 7] = [
         (
             "SESSION",
             vec![
@@ -134,6 +134,19 @@ fn help(color: bool) -> String {
                     "compare-modes",
                     "What works in a terminal session vs the login service, and why (read-only)"
                         .into(),
+                ),
+            ],
+        ),
+        (
+            "AGENTS",
+            vec![
+                (
+                    "needs-me",
+                    "What waits on you, then what finished, is paused, unknown or working, for every agent and bot in 3 Agents (read-only)".into(),
+                ),
+                (
+                    "catch-up",
+                    "[--today]  What finished, failed and waits on you since the last catch-up, or today, with each agent's last reply from Orca (none is saved)".into(),
                 ),
             ],
         ),
@@ -314,6 +327,20 @@ fn main() -> Result<()> {
             plain_output();
             print!("{}", terminal::what_works_command()?);
             Ok(())
+        }
+        // v9 ticket 107: the same; a catch-up keeps when it was, and nothing it read.
+        Command::NeedsMe => {
+            plain_output();
+            print!("{}", vibeconsole_core::needs::needs_me()?);
+            Ok(())
+        }
+        Command::CatchUp { today } => {
+            plain_output();
+            vibeconsole_core::needs::catch_up(today, |text| {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                Ok(out.write_all(text.as_bytes()).and_then(|()| out.flush())?)
+            })
         }
         // v7 ticket 141: read-only, no session, no owner lock, nothing opened for writing.
         Command::Describe => {
@@ -834,6 +861,7 @@ mod tests {
             "vibeconsole-ask-sequence",
             "vibeconsole-ask-setup",
             "vibeconsole-ask-setup-agents",
+            "vibeconsole-catch-me-up",
             "vibeconsole-create-skill",
             "vibeconsole-doctor",
             "vibeconsole-hardware-test",
@@ -842,6 +870,7 @@ mod tests {
             "vibeconsole-recipes",
             "vibeconsole-release",
             "vibeconsole-safety-review",
+            "vibeconsole-what-needs-me",
             "vibeconsole-why-silent",
         ];
         let mut found = std::fs::read_dir(&root)
@@ -891,7 +920,8 @@ mod tests {
                     .into_owned();
                 assert!(text.contains(&format!("\nname: {dir}\n")), "{name}: name");
                 assert!(
-                    text.contains("\ndescription: Use when"),
+                    text.contains("\ndescription: Use when")
+                        || text.contains("\ndescription: \"Use when"), // the creator quotes it
                     "{name}: description"
                 );
             }

@@ -6,7 +6,7 @@ use AgentState::{Finished, Idle, NeedsInput, NotRunning, SessionEnded, StatusUnk
 use mappings::Host as Lives;
 
 /// Makes `agent`'s last report `minutes` old.
-fn aged(file: &str, minutes: u64) {
+pub(super) fn aged(file: &str, minutes: u64) {
     let file = crate::status::state_dir().unwrap().join(file);
     let at = std::time::SystemTime::now() - Duration::from_secs(minutes * 60);
     std::fs::File::options()
@@ -657,8 +657,12 @@ fn an_agent_working_in_t3_code_shows_one_row() {
         "10",
         "42",
     );
+    let fresh = std::cell::Cell::new(false);
     let mut look = |seen: Option<Seen>| {
         t3::answered("t3-row-a", seen);
+        if fresh.take() {
+            ui.agents.t3_sessions.clear();
+        }
         let hosted = ui.agents.hear(&config, || None, &mut ui.lights);
         ui.agents.read(&config, &ui.lights);
         (ui.agents).settle(&hosted, &ui.lights, |name| ui.refresh.tmux_there(name));
@@ -700,6 +704,9 @@ fn an_agent_working_in_t3_code_shows_one_row() {
     let later = thread(0, &|t| t["status"] = "a later word".into());
     assert_eq!(look(later).1, Some(NeedsInput));
     // Once known it stays the agent's: an hour later, and in a folder below.
+    assert_eq!(look(done(60)), one(Finished));
+    // Another process, such as `vibeconsole needs-me`, knows it too (v9 ticket 107).
+    fresh.set(true);
     assert_eq!(look(done(60)), one(Finished));
     let below = format!("{folder}/below");
     session_in(&below, "mine", "needs-input", us, 0);

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// v7.7 ticket 158: the VibeConsole skills (the hub, the focused ones, one per Ask), embedded at build time: (path under
 /// `~/.claude/skills`, text). A test keeps this list equal to the repo's `.claude/skills`.
-pub const SKILLS: [(&str, &str); 32] = [
+pub const SKILLS: [(&str, &str); 34] = [
     // v7.8 ticket 31: adding a new MIDI device or gamepad.
     (
         "vibeconsole-add-controller/SKILL.md",
@@ -135,6 +135,15 @@ pub const SKILLS: [(&str, &str); 32] = [
     (
         "vibeconsole-create-skill/SKILL.md",
         include_str!("../../.claude/skills/vibeconsole-create-skill/SKILL.md"),
+    ),
+    // v9 ticket 107: made with the skill creator, only the name's start added.
+    (
+        "vibeconsole-what-needs-me/SKILL.md",
+        include_str!("../../.claude/skills/vibeconsole-what-needs-me/SKILL.md"),
+    ),
+    (
+        "vibeconsole-catch-me-up/SKILL.md",
+        include_str!("../../.claude/skills/vibeconsole-catch-me-up/SKILL.md"),
     ),
 ];
 /// v7.9 ticket 85: Claude Code's skills folder, then the one Codex and Oh My Pi read.
