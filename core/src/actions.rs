@@ -253,6 +253,10 @@ pub enum Action {
         agent: String,
         finished: bool,
     },
+    /// v9 ticket 183: a worker job: settles a T3 Code agent's saved thread once its turn is over.
+    SettleAgent {
+        agent: String,
+    },
     /// v7.9 ticket 36: answer the tmux agent that needs the user most: the session selects its
     /// window and sets the answer layer, whose keys go to that window; pressed while
     /// answering, it goes to the next waiting agent. The worker never runs it.
@@ -1184,6 +1188,7 @@ impl Action {
             }
             Self::DictatedPrompt { .. } => Err("dictated text cannot be saved".into()),
             Self::CloseAgent { .. } => Err("closing an agent cannot be saved".into()),
+            Self::SettleAgent { .. } => Err("settling a thread cannot be saved".into()),
             Self::PromptOwn { text, .. }
                 if text.trim().is_empty() || text.len() > MAX_STEP_TEXT =>
             {
@@ -1414,6 +1419,7 @@ impl Action {
             }
             Self::DictatedPrompt { .. } => "dictated-prompt".into(),
             Self::CloseAgent { .. } => "close-agent".into(),
+            Self::SettleAgent { .. } => "settle-agent".into(),
             Self::Answer => "answer".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
             Self::Password { name, enter } => {
@@ -1845,6 +1851,7 @@ impl Action {
             Self::TellAgent { agent, .. } => format!("Tell an agent ({agent})"),
             Self::DictatedPrompt { agent, .. } => format!("Dictation to {agent}"),
             Self::CloseAgent { agent, .. } => format!("Close {agent}"),
+            Self::SettleAgent { agent } => format!("Settle {agent}'s thread"),
             Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Password { name, enter } => format!(
@@ -4495,7 +4502,8 @@ fn lane(action: &Action) -> Option<&str> {
             ..
         }
         | Action::DictatedPrompt { agent, .. }
-        | Action::CloseAgent { agent, .. } => Some(agent),
+        | Action::CloseAgent { agent, .. }
+        | Action::SettleAgent { agent } => Some(agent),
         Action::Sequence(steps) => match steps.as_slice() {
             [Step::Agent(agent)] => Some(agent),
             _ => None,
@@ -4670,8 +4678,10 @@ impl Dispatcher {
             }
             dictated_text(text.as_bytes().to_vec())?;
         // Neither can be saved: `@t7` is a terminal in herdr now (`herdr::go_to` checks it).
-        } else if !matches!(&action, Action::CloseAgent { .. })
-            && !matches!(&action, Action::HerdrFocus(at) if at.starts_with('@'))
+        } else if !matches!(
+            &action,
+            Action::CloseAgent { .. } | Action::SettleAgent { .. }
+        ) && !matches!(&action, Action::HerdrFocus(at) if at.starts_with('@'))
         {
             action.validate()?;
         }
@@ -5005,6 +5015,7 @@ fn perform(
         Action::CloseAgent { agent, finished } => {
             crate::closing::close(agent, *finished, cancelled)
         }
+        Action::SettleAgent { agent } => crate::t3::settle(agent, cancelled),
         Action::HerdrWindow(word) => {
             let ids = crate::front::installed_ids(HERDR);
             with_front(HERDR, &ids, cancelled, tap, || {
@@ -5344,6 +5355,7 @@ impl Action {
             Self::Project(ProjectDo::Handoff(_)) => "handoff",
             Self::DictatedPrompt { .. } => "dictated-prompt",
             Self::CloseAgent { .. } => "close-agent",
+            Self::SettleAgent { .. } => "settle-agent",
             Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
             Self::OrcaJump { .. } => "orca-jump",
