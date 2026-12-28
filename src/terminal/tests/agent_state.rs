@@ -29,6 +29,7 @@ pub(super) fn with_agents(name: &str, agents: &[(&str, Lives)]) -> (PathBuf, Ter
             };
             let mut agent = mappings::Agent::new(name, launch, name).unwrap();
             agent.host = *host;
+            agent.session = (*host == Lives::OrcaBot).then(|| format!("id-{name}"));
             agent
         })
         .collect();
@@ -38,7 +39,7 @@ pub(super) fn with_agents(name: &str, agents: &[(&str, Lives)]) -> (PathBuf, Ter
     (dir, ui)
 }
 /// What Live, the Agents page and the lights each say of `agent`.
-fn said(ui: &Terminal, agent: &str) -> [String; 3] {
+pub(super) fn said(ui: &Terminal, agent: &str) -> [String; 3] {
     let live = (ui.agent_rows().into_iter())
         .find(|row| row.name == agent)
         .unwrap();

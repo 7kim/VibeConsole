@@ -114,8 +114,9 @@ pub const DEVICES_VERSION: u64 = 15;
 /// agent's `session`; older files load none. v5 (v9 ticket 17) adds `projects`, and an agent names
 /// one as its `project`; an older file's folders (`dir`, and lights.json's) become projects. v6 (v9
 /// ticket 21) adds host `t3-code`; v5 files load unchanged. v7 (v9 ticket 22) adds host `rex`; v6
-/// files load unchanged.
-pub const AGENTS_VERSION: u64 = 7;
+/// files load unchanged. v8 (v9 ticket 103) adds host `orca-bot`, whose `session` is the bot's ID;
+/// v7 files load unchanged.
+pub const AGENTS_VERSION: u64 = 8;
 /// The version this VibeConsole saves `file` as.
 fn newest(file: &str) -> u64 {
     match file {
@@ -2852,10 +2853,50 @@ mod tests {
         config.agents.push(rex);
         mappings::save_config(&path, &config).unwrap();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["version"], 7);
+        assert_eq!(saved["version"], AGENTS_VERSION);
         let last = saved["agents"].as_array().unwrap().last().unwrap();
         assert_eq!(last["host"], "rex");
         assert_eq!(mappings::load_config(&path).unwrap(), config);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 103: a v7 file loads unchanged; a bot is saved by its Orca ID in v8, and one
+    /// without a usable ID is refused with the last valid file kept.
+    #[test]
+    fn agents_json_v8_has_orca_bots_and_v7_loads_unchanged() {
+        let dir = folder("orca-bot-host");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("agents.json");
+        let mut v7: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v7["version"] = 7.into();
+        fs::write(&file, serde_json::to_string_pretty(&v7).unwrap()).unwrap();
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        let mut bot = mappings::Agent::new("bug", "claude", "bug").unwrap();
+        bot.host = mappings::Host::OrcaBot;
+        bot.session = Some("ea430a85-7272-4d7b".into());
+        config.agents.push(bot);
+        mappings::save_config(&path, &config).unwrap();
+        let good = fs::read_to_string(&file).unwrap();
+        let saved: Value = serde_json::from_str(&good).unwrap();
+        assert_eq!(saved["version"], 8);
+        let last = saved["agents"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            (&last["host"], &last["session"]),
+            (&"orca-bot".into(), &"ea430a85-7272-4d7b".into())
+        );
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        for id in [None, Some("--all"), Some("a b")] {
+            let mut bad = config.clone();
+            bad.agents.last_mut().unwrap().session = id.map(Into::into);
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert!(error.contains("agent bug: its session must be"), "{error}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), good);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -273,6 +273,8 @@ These actions use **Trigger**, not synthetic hold/toggle semantics. A fresh pad/
 
 ## 🤖 AI coding controls
 
+**Orca bots** can be agents too: 3 Agents › Add agent, then Orca bot, and pick one by name. It is saved by its Orca ID, so a new name in Orca changes nothing. Its row shows Orca's name for it and what it does: idle, working, finished, paused, gone (deleted in Orca) or unknown. Orca doesn't say when you have read a finished chat, so a finish older than the stale limit shows as idle. Only this computer's bots are listed. Sending to a bot and opening its chat aren't built yet.
+
 **Agents** (3 Agents › **Agents**) have a name, a launch command, and a tmux window name; defaults are `claude` and `codex`. All agents run in one tmux session, `vibe`, which VibeConsole creates as needed: watch it with `tmux attach -t vibe`.
 
 New actions in `/configure` → **Action family**:

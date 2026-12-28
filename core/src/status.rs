@@ -21,6 +21,10 @@ pub enum AgentState {
     OtherFolder,
     /// v9 ticket 102: an Orca agent whose chosen session is no longer live.
     SessionEnded,
+    /// v9 ticket 103: an Orca bot that is paused in Orca.
+    Paused,
+    /// v9 ticket 103: an Orca bot Orca no longer has.
+    Gone,
     /// Nobody can say: Orca gave no word VibeConsole knows, or the last report is old and
     /// nothing confirms it (v9 ticket 13).
     StatusUnknown,
@@ -28,7 +32,7 @@ pub enum AgentState {
 
 impl AgentState {
     /// Every state, in declaration order.
-    pub const ALL: [AgentState; 9] = [
+    pub const ALL: [AgentState; 11] = [
         Self::Idle,
         Self::Thinking,
         Self::NeedsInput,
@@ -37,6 +41,8 @@ impl AgentState {
         Self::NotRunning,
         Self::OtherFolder,
         Self::SessionEnded,
+        Self::Paused,
+        Self::Gone,
         Self::StatusUnknown,
     ];
 
@@ -51,6 +57,8 @@ impl AgentState {
             Self::NotRunning => "not-running",
             Self::OtherFolder => "other-folder",
             Self::SessionEnded => "session-ended",
+            Self::Paused => "paused",
+            Self::Gone => "gone",
             Self::StatusUnknown => "status-unknown",
         }
     }
@@ -65,6 +73,8 @@ impl AgentState {
             Self::NotRunning => "NOT RUNNING",
             Self::OtherFolder => "OTHER FOLDER",
             Self::SessionEnded => "SESSION ENDED",
+            Self::Paused => "PAUSED",
+            Self::Gone => "GONE",
             Self::StatusUnknown => "STATUS UNKNOWN",
             Self::Idle => "IDLE",
         }
@@ -92,7 +102,7 @@ impl std::fmt::Display for AgentState {
     }
 }
 
-/// The inverse of `as_str`: exactly the eight words, nothing else.
+/// The inverse of `as_str`: exactly those words, nothing else.
 impl std::str::FromStr for AgentState {
     type Err = String;
     fn from_str(word: &str) -> std::result::Result<Self, String> {
@@ -1059,7 +1069,7 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
 }
 
 /// Orca's own words (and ours) for a state; None for one it adds later.
-fn orca_state(state: &str) -> Option<AgentState> {
+pub(crate) fn orca_state(state: &str) -> Option<AgentState> {
     Some(match state {
         "working" | "thinking" | "running" => AgentState::Thinking,
         "waiting" | "blocked" | "needs-input" => AgentState::NeedsInput,

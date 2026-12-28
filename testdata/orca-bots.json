@@ -1,0 +1,20 @@
+{
+  "recorded": "Orca 1.4.324, 28 Dec 2026: `orca bot list --json` and `orca worktree ps --json`. Names, IDs and paths are replaced and fields VibeConsole doesn't read are left out.",
+  "list": {"ok": true, "result": {"bots": [
+    {"id": "b-idle", "name": "Quiet one", "agent": "claude", "paused": false, "chats": {"count": 0, "home": true}},
+    {"id": "b-working", "name": "Bug investigation", "agent": "claude", "paused": false, "chats": {"count": 1, "home": true}},
+    {"id": "b-finished", "name": "Site Architect", "agent": "codex", "paused": false, "chats": {"count": 1, "home": true}},
+    {"id": "b-paused", "name": "Night watch", "agent": "claude", "paused": true, "chats": {"count": 1, "home": true}}
+  ], "unreachable": [{"name": "dev"}]}},
+  "ps": {"ok": true, "result": {"hostScope": {"hostIds": ["local"]}, "truncated": false, "worktrees": [
+    {"workspaceKind": "git", "hostId": "local", "path": "/work/app", "repo": "app", "unverifiableTerminalCount": 0, "agents": [
+      {"agentType": "claude", "paneKey": "tab:leaf", "address": "term_1", "state": "working", "updatedAt": 1798471559574, "hasLivePty": true}]},
+    {"workspaceKind": "folder-workspace", "hostId": "local", "path": "/home/u/.orca/bots/quiet-one", "repo": "Bots", "unverifiableTerminalCount": 0, "bot": "Quiet one", "botHome": true, "agents": []},
+    {"workspaceKind": "folder-workspace", "hostId": "local", "path": "/home/u/.orca/bots/bug-investigation", "repo": "Bots", "unverifiableTerminalCount": 0, "bot": "Bug investigation", "botHome": true, "agents": [
+      {"agentType": "claude", "paneKey": "structured-agent-session-1:2", "address": "orca_session_id:1", "orcaSessionId": "1", "state": "working", "updatedAt": 1798471559574}]},
+    {"workspaceKind": "folder-workspace", "hostId": "local", "path": "/home/u/.orca/bots/site-architect", "repo": "Bots", "unverifiableTerminalCount": 0, "bot": "Site Architect", "botHome": true, "agents": [
+      {"agentType": "codex", "paneKey": "structured-agent-session-3:4", "address": "orca_session_id:3", "orcaSessionId": "3", "state": "done", "updatedAt": 1797945930009}]},
+    {"workspaceKind": "folder-workspace", "hostId": "local", "path": "/home/u/.orca/bots/night-watch", "repo": "Bots", "unverifiableTerminalCount": 0, "bot": "Night watch", "botHome": true, "agents": [
+      {"agentType": "claude", "paneKey": "structured-agent-session-5:6", "address": "orca_session_id:5", "orcaSessionId": "5", "state": "done", "updatedAt": 1797946116869}]}
+  ]}}
+}

@@ -1487,13 +1487,16 @@ impl Pages {
                         Some(OrcaPlace::Ended) => " · ⚠ its session ended",
                         _ => mark,
                     };
-                    let folder = AgentRow {
-                        folder: directory,
-                        state,
-                        host: None,
-                        ..AgentRow::unknown(agent)
-                    }
-                    .place();
+                    let folder = match run.agents.bots.get(&agent.name) {
+                        Some((bot, _)) => bot.clone().unwrap_or_else(|| "—".into()),
+                        None => AgentRow {
+                            folder: directory,
+                            state,
+                            host: None,
+                            ..AgentRow::unknown(agent)
+                        }
+                        .place(),
+                    };
                     let closes = match run.agents.closing.contains_key(&agent.name) {
                         true => format!(" · {CLOSES}"),
                         false => String::new(),

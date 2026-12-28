@@ -280,6 +280,7 @@ struct Script {
     orca_list: Option<String>,
     /// What `orca worktree ps --json` says (v9 ticket 102).
     orca_ps: Option<String>,
+    orca_bots: Option<String>,
     /// T3 Code's key file (v7 ticket 17).
     t3: String,
     /// v9 ticket 21: writing it fails.
@@ -574,6 +575,9 @@ impl Host for Script {
         }
         if let (Some(ps), [.., "worktree", "ps", "--json"]) = (&self.orca_ps, args) {
             return Ok(ps.clone());
+        }
+        if let (Some(bots), [.., "bot", "list", "--json"]) = (&self.orca_bots, args) {
+            return Ok(bots.clone());
         }
         match &self.run_error {
             Some(error) => Err(error.clone().into()),
@@ -34989,7 +34993,8 @@ fn the_design_only_gets_simpler() {
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).
-    const HOST_USES: usize = 45;
+    /// v9 ticket 103 counts Orca's bots (three more: state, going to it, what it runs).
+    const HOST_USES: usize = 48;
     fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -37723,6 +37728,7 @@ mod detect;
 mod held_keys;
 mod herdr;
 mod insights;
+mod orca_bots;
 mod projects;
 mod refresh;
 mod remove_many;

@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "default_agent": "Claude Code",
   "agent_model": "",
   "agent_installer": "auto",

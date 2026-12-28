@@ -652,6 +652,12 @@ fn both_pages_offer_and_send_the_same_on_every_host() {
         crate::status::write(&name, Thinking).unwrap();
         for page in [on_live, on_agents] {
             ui.refresh_agent_states();
+            if let Some(why) = host.cannot(mappings::Ability::Send) {
+                page(&mut ui, pick_row(1));
+                assert!(ui.notice.ends_with(why), "{host:?}: {}", ui.notice);
+                no_job(&ran);
+                continue;
+            }
             page(
                 &mut ui,
                 pick_row(1).into_iter().chain(keys(&[Enter])).collect(),

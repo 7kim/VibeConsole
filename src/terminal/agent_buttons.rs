@@ -144,6 +144,7 @@ impl Terminal {
             why => why,
         };
         let close = host.cannot(Ability::Close);
+        let go_to = host.cannot(Ability::GoTo);
         let not_when = |state: AgentState| match state {
             _ if close.is_some() => close,
             AgentState::Finished => Some("it has finished; Close now ends it"),
@@ -164,7 +165,7 @@ impl Terminal {
             title = format!("{title}\n{}", host.abilities());
         }
         let four = [
-            (AgentDo::GoTo, "Go to it".to_owned()),
+            (AgentDo::GoTo, line("Go to it", go_to)),
             (AgentDo::Send, line("Send a prompt", send)),
             (AgentDo::WhenFinished, when_row),
             (AgentDo::CloseNow, line("Close now", close)),
@@ -184,10 +185,10 @@ impl Terminal {
             return Ok(None);
         };
         match picked {
-            AgentDo::GoTo => {
-                self.go_to_agent(row)
-                    .map_err(|e| format!("go to agent {name}: {e}"))?;
-            }
+            AgentDo::GoTo => match go_to {
+                Some(why) => self.notice = unavailable("Go to it", why),
+                None => (self.go_to_agent(row)).map_err(|e| format!("go to agent {name}: {e}"))?,
+            },
             AgentDo::Send => match send {
                 Some(why) => self.notice = unavailable("Send a prompt", why),
                 None => self.send_saved_prompt(name)?,

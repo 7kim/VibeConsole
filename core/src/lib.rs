@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod answer;
 pub mod app_server;
+pub mod bots;
 pub mod button_devices;
 pub mod chat_apps;
 pub mod closing;

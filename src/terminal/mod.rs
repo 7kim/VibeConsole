@@ -5,6 +5,7 @@ mod detect;
 mod history;
 mod insights;
 mod needs_me;
+mod orca_bots;
 mod page_data;
 mod page_rows;
 mod passwords;
@@ -2538,6 +2539,10 @@ impl Terminal {
                 return Ok(());
             }
             Some(mappings::Host::Rex) => return self.go_to_rex(row),
+            Some(host @ mappings::Host::OrcaBot) => {
+                let why = host.cannot(mappings::Ability::GoTo);
+                return Err(why.unwrap_or("unavailable").into());
+            }
             None => return Err("a session VibeConsole didn't start; open it where it runs".into()),
         }
         self.clear_finished(std::slice::from_ref(&row.name));
@@ -2982,6 +2987,11 @@ impl Terminal {
         let live = orca_snapshot;
         #[cfg(test)]
         let live = || None;
+        #[cfg(not(test))]
+        let bots = vibeconsole_core::session::agents::orca_bots_snapshot;
+        #[cfg(test)]
+        let bots = || None;
+        self.agents.hear_bots(&config, bots);
         let hosted = self.agents.hear(&config, live, &mut self.lights);
         self.pages.agent_cards = config.look.agent_cards;
         self.xbox_seen |= self
@@ -3025,7 +3035,7 @@ impl Terminal {
             self.flush_usage(); // v7.7 ticket 164
         }
         self.agents.read_contexts();
-        self.rumble_since(&before);
+        self.rumble_since(&orca_bots::without_first(before, &self.agents));
     }
     /// v7.9 ticket 44: a named agent that moved into needs-decision, needs-input or finished.
     /// The first reading after start only records (no stale "finished").
@@ -3319,7 +3329,7 @@ impl Terminal {
                     Some(AgentState::NeedsInput | AgentState::NeedsDecision) => {
                         Some("is asking you something")
                     }
-                    Some(AgentState::NotRunning | AgentState::SessionEnded) => {
+                    Some(AgentState::NotRunning | AgentState::SessionEnded | AgentState::Gone) => {
                         Some("isn't running")
                     }
                     _ => Some("has no known state"),
@@ -4217,6 +4227,9 @@ impl Terminal {
             .ok_or("selected agent is unavailable")?;
         if target.host.backend().named {
             return Err("this action is unavailable on herdr".into());
+        }
+        if let Some(why) = target.host.cannot(mappings::Ability::Dictate) {
+            return Err(why.into());
         }
         if config.flow_shortcut.is_empty() {
             return Err(
@@ -10429,6 +10442,7 @@ fn step_editor(
                         let names = mappings::load_config(path)?
                             .agents
                             .into_iter()
+                            .filter(|a| a.host.cannot(mappings::Ability::Start).is_none())
                             .map(|a| a.name)
                             .collect::<Vec<_>>();
                         choose(ui, "Agent", &names)?.map(|i| Step::Agent(names[i].clone()))
@@ -10829,7 +10843,7 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             .map(|a| {
                 let host = match a.host.backend() {
                     facts if facts.windows => format!("{} | tmux {}", a.launch, a.window),
-                    facts if facts.named => a.runs(),
+                    facts if facts.named || facts.bots => a.runs(),
                     _ => format!(
                         "{} in {}",
                         a.runs(),
@@ -10963,6 +10977,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             "app-server (Codex only: VibeConsole runs it with codex app-server in its folder)",
             "T3 Code (a thread its first prompt starts, in a folder T3 Code has as a project)",
             "Rex (VibeConsole starts it in its own Rex session)",
+            "Orca bot (one of the bots you made in Orca, picked from a list)",
         ]),
         hosts.iter().position(|h| {
             *h == (existing.as_ref()).map_or_else(|| ui.new_agent_host(), |a| a.host)
@@ -10972,7 +10987,16 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         return Ok(());
     };
     let host = hosts[host];
+    let mut bot = None;
     let (launch, window, dir) = match host {
+        host if host.backend().bots => {
+            let Some((id, kind)) = orca_bots::choose(ui, &config, existing.as_ref())? else {
+                return Ok(());
+            };
+            bot = Some(id);
+            let window = rex::window(&config.agents, existing.as_ref(), host, &name);
+            (kind, window, String::new())
+        }
         host if host.backend().named && !ui.herdr_core() => {
             (name.clone(), name.clone(), String::new())
         }
@@ -11070,6 +11094,9 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     == (agent.host, &agent.launch, &agent.project)
             {
                 agent.session = old.session.clone();
+            }
+            if bot.is_some() {
+                agent.session.clone_from(&bot);
             }
             if let Some(old) = &existing {
                 // v7.8 ticket 28: a rename keeps the devices that follow it, in the same save.
@@ -19346,7 +19373,8 @@ fn orca_mapping(
             let open = agents.len();
             // v9 ticket 102: an agent that names its session is a jump of its own, by name.
             let config = mappings::load_config(path)?;
-            for agent in config.agents.iter().filter(|a| a.session.is_some()) {
+            let chosen = |a: &&mappings::Agent| a.session.is_some() && a.host.backend().workspaces;
+            for agent in config.agents.iter().filter(chosen) {
                 // Found by name: a folder is only shown.
                 let folder = config.agent_directory(agent)?.unwrap_or_else(|| "/".into());
                 agents.push((format!("@{}", agent.name), folder));

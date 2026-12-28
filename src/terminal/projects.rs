@@ -449,7 +449,8 @@ pub(super) fn prompt_targets(
     project: Option<&str>,
 ) -> Vec<Target> {
     let now = project.or(current(path, config).map(|p| p.name.as_str()));
-    let mut agents = config.agents.iter().collect::<Vec<_>>();
+    let sends = |a: &&mappings::Agent| a.host.cannot(mappings::Ability::Send).is_none();
+    let mut agents = config.agents.iter().filter(sends).collect::<Vec<_>>();
     if let Some(now) = now {
         agents.sort_by_key(|a| config.project_of(a).is_none_or(|p| p.name != now));
     }

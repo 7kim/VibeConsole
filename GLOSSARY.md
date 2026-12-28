@@ -86,14 +86,14 @@ _Avoid_: Prompt chain
 
 **Agent**:
 A coding agent VibeConsole can prompt, jump to and show the status of.
-_Avoid_: Bot, assistant, session
+_Avoid_: Bot (alone: an Orca bot is a chat in Orca, which an agent may be), assistant, session
 
 **Host**:
-Where an agent lives: tmux, Orca, herdr, a Codex app-server, T3 Code or Rex.
+Where an agent lives: tmux, Orca, herdr, a Codex app-server, T3 Code or Rex; or it is one of Orca's bots.
 _Avoid_: Backend, provider
 
 **Agent state**:
-What an agent is doing, one value per agent read by every page and light: needs a decision, needs input, thinking, finished, idle, not running, in another folder, its chosen session ended, or unknown.
+What an agent is doing, one value per agent read by every page and light: needs a decision, needs input, thinking, finished, idle, not running, in another folder, its chosen session ended, paused or gone (an Orca bot), or unknown.
 _Avoid_: Status (alone), agent mode
 
 **Hook report**:

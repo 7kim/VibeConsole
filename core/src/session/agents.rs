@@ -14,6 +14,7 @@ use crate::status::{AgentState, OrcaSession, Report, Session, Source, newest};
 use crate::system::clock::local;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 pub struct Agents {
@@ -22,6 +23,14 @@ pub struct Agents {
     /// v7.7 ticket 151: each agent's host and folder, in `states` order.
     pub places: Vec<(mappings::Host, Option<String>)>,
     pub orca_places: BTreeMap<String, OrcaPlace>,
+    /// v9 ticket 103: each Orca bot among the agents: Orca's name for it now, and what it does.
+    pub bots: BTreeMap<String, (Option<String>, Report)>,
+    /// The folders of those bots, whose chats' hook sessions are the bots' own.
+    pub bot_homes: Vec<PathBuf>,
+    /// The bots Orca has told of since the start, and those it told of for the first time just
+    /// now: what they did before isn't news.
+    pub bots_told: BTreeSet<String>,
+    pub bots_first: BTreeSet<String>,
     /// v9 ticket 13: how old the last report of each agent or outside folder is whose state
     /// is unknown because of it, and the limit (`Config::stale_after_minutes`).
     pub report_ages: BTreeMap<String, Duration>,
@@ -184,6 +193,10 @@ impl Default for Agents {
             states: Vec::new(),
             places: Vec::new(),
             orca_places: BTreeMap::new(),
+            bots: BTreeMap::new(),
+            bot_homes: Vec::new(),
+            bots_told: BTreeSet::new(),
+            bots_first: BTreeSet::new(),
             report_ages: BTreeMap::new(),
             report_times: BTreeMap::new(),
             said: BTreeMap::new(),
@@ -236,6 +249,54 @@ impl From<Report> for Heard {
 }
 
 impl Agents {
+    /// v9 ticket 103: the agents that are Orca bots, by the IDs saved for them, as Orca last told
+    /// of them (`known`; None: no answer).
+    pub fn hear_bots(
+        &mut self,
+        config: &mappings::Config,
+        known: impl FnOnce() -> Option<crate::bots::Bots>,
+    ) {
+        let bots = (config.agents.iter()).filter(|a| a.host.backend().bots);
+        let mut bots = bots.peekable();
+        let listed = bots.peek().is_some();
+        let known = bots.peek().and_then(|_| known());
+        // A missed answer moves no bot: their folders stay as last told.
+        if known.is_some() || !listed {
+            self.bot_homes.clear();
+        }
+        self.bots_first.clear();
+        self.bots = bots
+            .filter_map(|agent| {
+                let id = agent.session.as_deref()?;
+                let state = |state| Report {
+                    state,
+                    reason: None,
+                    at: SystemTime::now(),
+                    timed: false,
+                    from: Source::Orca,
+                };
+                let report = match &known {
+                    None => state(AgentState::StatusUnknown),
+                    Some(bots) => bots.report(id).unwrap_or_else(|| state(AgentState::Gone)),
+                };
+                let bot = known.as_ref().and_then(|bots| bots.get(id));
+                self.bot_homes
+                    .extend(bot.and_then(|bot| bot.home.clone()).map(PathBuf::from));
+                if known.is_some() && self.bots_told.insert(agent.name.clone()) {
+                    self.bots_first.insert(agent.name.clone());
+                }
+                Some((
+                    agent.name.clone(),
+                    (bot.map(|bot| bot.name.clone()), report),
+                ))
+            })
+            .collect();
+        // Not told yet since the start: the folder Orca keeps its bots in stands for them all.
+        if listed && self.bots_told.is_empty() {
+            let all = std::env::home_dir().map(|home| home.join(".orca/bots"));
+            self.bot_homes = all.into_iter().collect();
+        }
+    }
     /// v9 ticket 21: whether `agent` is a T3 Code thread.
     pub fn in_t3(&self, agent: &str) -> bool {
         (self.states.iter().zip(&self.places))
@@ -259,6 +320,15 @@ impl Agents {
             Vec::new()
         };
         self.join_t3(config, &mut sessions);
+        // v9 ticket 103: a listed bot's own chat has its row; a terminal in its folder is another.
+        let terminal = |pane: &str| !pane.starts_with("structured-agent-session-");
+        sessions.retain(|s| {
+            s.pane.as_deref().is_some_and(terminal)
+                || !self
+                    .bot_homes
+                    .iter()
+                    .any(|home| Path::new(&s.cwd).starts_with(home))
+        });
         let other = config.light_other_on.then_some(config.light_other);
         let folders = config.light_folders();
         let lit = config.status_lights && (other.is_some() || !folders.is_empty());
@@ -493,6 +563,8 @@ impl Agents {
                 AgentState::NotRunning
                     | AgentState::OtherFolder
                     | AgentState::SessionEnded
+                    | AgentState::Paused
+                    | AgentState::Gone
                     | AgentState::StatusUnknown
             );
             (self.since.get(name))
@@ -547,7 +619,10 @@ impl Agents {
                 let state = *state;
                 AgentRow {
                     name: name.clone(),
-                    project: orca.map_or_else(|| project(&folder), |s| s.project.clone()),
+                    project: match self.bots.get(name) {
+                        Some((bot, _)) => bot.clone().unwrap_or_else(|| "—".into()),
+                        None => orca.map_or_else(|| project(&folder), |s| s.project.clone()),
+                    },
                     window: window.clone(),
                     folder,
                     workspace: orca.map(|s| s.workspace.clone()),
@@ -608,6 +683,8 @@ impl Agents {
                 | AgentState::NotRunning
                 | AgentState::OtherFolder
                 | AgentState::SessionEnded
+                | AgentState::Paused
+                | AgentState::Gone
                 | AgentState::StatusUnknown => 3,
                 AgentState::Finished => 4,
             };
@@ -628,6 +705,11 @@ impl Agents {
         // context file may stand in)
         let mut rows = Vec::new();
         for (index, (name, _, _)) in self.states.iter().enumerate() {
+            // v9 ticket 103: Orca gives no numbers for a bot; a file of its name is another
+            // program's.
+            if self.bots.contains_key(name) {
+                continue;
+            }
             let orca = self.places.get(index).map(|(host, _)| *host) == Some(mappings::Host::Orca);
             let codex = self.codex.get(index).copied().unwrap_or(false);
             // v9 ticket 61: a tmux agent's by the program its hook ran as; a file without one
@@ -885,6 +967,19 @@ impl Agents {
                     None if matches!(place, Some(OrcaPlace::Live(..))) => Heard::There,
                     None => Heard::Nothing,
                 },
+            },
+            Host::OrcaBot => match self.bots.get(name) {
+                // Only Orca's word: a state file of this name is another program's. Orca doesn't
+                // say when you read a finished chat, so an old one is at rest.
+                Some((_, report)) => {
+                    let mut report = report.clone();
+                    let old = || report.at.elapsed().is_ok_and(|age| age >= self.stale_after);
+                    if report.state == AgentState::Finished && old() {
+                        report.state = AgentState::Idle;
+                    }
+                    report.into()
+                }
+                None => Heard::NotAsked,
             },
             Host::Tmux => match tmux_there(name) {
                 Some(true) => Heard::There,
@@ -1230,6 +1325,10 @@ impl AgentRow {
 /// v7.9 ticket 02: an agent's own state file. Only a tmux agent's hooks write it, so only
 /// there does no file mean not running; Orca and herdr places decide the rest.
 pub fn agent_state(agent: &mappings::Agent) -> AgentState {
+    // Only Orca knows what its bot does.
+    if agent.host.backend().bots {
+        return AgentState::StatusUnknown;
+    }
     // v7.9 ticket 149: an app-server agent runs only while this process holds its server;
     // while a start or prompt is under way, what its turns last reported (no file: not-running).
     if agent.host.backend().threads {
@@ -1360,37 +1459,49 @@ pub(crate) fn orca_place(
 
 /// The controller loop uses the latest result while Orca runs off-thread.
 pub fn orca_snapshot() -> Option<Vec<crate::status::OrcaSession>> {
-    use std::sync::Mutex;
-    static CACHE: Mutex<(Option<Instant>, OrcaKnown)> = Mutex::new((
-        None,
-        OrcaKnown {
-            live: None,
-            missed: false,
-        },
-    ));
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache
+    static CACHE: OrcaCache<Vec<crate::status::OrcaSession>> = Mutex::new((None, OrcaKnown::NEW));
+    snapshot(&CACHE, orca_live)
+}
+/// v9 ticket 103: the same, of Orca's bots. Asked only while an agent is one.
+// ponytail: `worktree ps` runs a second time for them; share its text if that ever costs.
+pub fn orca_bots_snapshot() -> Option<crate::bots::Bots> {
+    static CACHE: OrcaCache<crate::bots::Bots> = Mutex::new((None, OrcaKnown::NEW));
+    snapshot(&CACHE, || {
+        let list = orca_json(&["bot", "list", "--json"])?;
+        // Half an answer is a missed one: one of those changes nothing.
+        let ps = orca_json(&["worktree", "ps", "--json"])?;
+        crate::bots::read(&list, Some(&ps))
+    })
+}
+type OrcaCache<T> = Mutex<(Option<Instant>, OrcaKnown<T>)>;
+/// What `cache` knows; `ask` runs on its own thread, at most every four seconds.
+fn snapshot<T: Clone + Send>(cache: &'static OrcaCache<T>, ask: fn() -> Option<T>) -> Option<T> {
+    let mut known = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if known
         .0
         .is_none_or(|last| last.elapsed() >= Duration::from_secs(4))
     {
-        cache.0 = Some(Instant::now());
-        std::thread::spawn(|| {
-            let sessions = orca_live();
-            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.1.answered(sessions);
+        known.0 = Some(Instant::now());
+        std::thread::spawn(move || {
+            let answer = ask();
+            let mut known = cache.lock().unwrap_or_else(|e| e.into_inner());
+            known.1.answered(answer);
         });
     }
-    cache.1.live.clone()
+    known.1.live.clone()
 }
 /// v9 ticket 102: what Orca last said is live. One missed answer keeps it, so a slow moment
 /// doesn't put a waiting agent's light out and alert again; the second says nothing is known.
-#[derive(Default)]
-struct OrcaKnown {
-    live: Option<Vec<crate::status::OrcaSession>>,
+struct OrcaKnown<T> {
+    live: Option<T>,
     missed: bool,
 }
-impl OrcaKnown {
-    fn answered(&mut self, answer: Option<Vec<crate::status::OrcaSession>>) {
+impl<T> OrcaKnown<T> {
+    const NEW: Self = Self {
+        live: None,
+        missed: false,
+    };
+    fn answered(&mut self, answer: Option<T>) {
         let missed = answer.is_none();
         if !missed || self.missed {
             self.live = answer;
@@ -1402,13 +1513,17 @@ impl OrcaKnown {
 /// Orca's live agent panes, or None when its CLI is missing, slow, fails or answers
 /// something invalid. Blocks up to 3 s.
 pub fn orca_live() -> Option<Vec<crate::status::OrcaSession>> {
+    crate::status::orca_live_sessions(&orca_json(&["worktree", "ps", "--json"])?)
+}
+fn orca_json(args: &[&str]) -> Option<String> {
     let program = crate::actions::orca_program().ok()?;
     let output = crate::program("timeout")
-        .args(["--kill-after=1", "2", &program, "worktree", "ps", "--json"])
+        .args(["--kill-after=1", "2", &program])
+        .args(args)
         .output()
         .ok()
         .filter(|output| output.status.success())?;
-    crate::status::orca_live_sessions(&String::from_utf8_lossy(&output.stdout))
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// `HH:MM` local time for seconds since 1970 (v7.7 ticket 163).
@@ -1587,7 +1702,7 @@ mod tests {
     #[test]
     fn one_missed_answer_from_orca_changes_nothing() {
         let live = Some(Vec::new());
-        let mut known = OrcaKnown::default();
+        let mut known = OrcaKnown::NEW;
         let mut after = |answer: Option<Vec<crate::status::OrcaSession>>| {
             known.answered(answer);
             known.live.is_some()

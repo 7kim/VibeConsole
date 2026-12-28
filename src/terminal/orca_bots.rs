@@ -1,0 +1,99 @@
+//! v9 ticket 103: Orca's bots on the screens: picking one for an agent.
+
+use super::*;
+
+/// v9 ticket 103: one of Orca's bots by name, for the agent being added or edited (`old`): its ID
+/// and the program it runs. None: nothing picked, or why there was nothing to pick is on screen.
+pub(super) fn choose(
+    ui: &mut impl Ui,
+    config: &mappings::Config,
+    old: Option<&mappings::Agent>,
+) -> Result<Option<(String, String)>> {
+    let mut orca = |what: [&str; 2]| {
+        let program = orca_ui_program()?;
+        ui.run(
+            &[
+                &["timeout", "--kill-after=1", "3", &program][..],
+                &what,
+                &["--json"],
+            ]
+            .concat(),
+        )
+    };
+    let bots = match (orca(["bot", "list"]), orca(["worktree", "ps"])) {
+        (Ok(list), Ok(ps)) => vibeconsole_core::bots::read(&list, Some(&ps)),
+        _ => None,
+    };
+    let Some(mut bots) = bots.map(|bots| bots.all) else {
+        not_saved(ui, &format!("process: {ORCA_NO_ANSWER}"))?;
+        return Ok(None);
+    };
+    // Orca lists paired computers' bots too, but not what they do, and leaves them out while that
+    // computer is off: one of those would look deleted.
+    let all = bots.len();
+    bots.retain(|bot| bot.home.is_some());
+    let left_out = match all - bots.len() {
+        0 => String::new(),
+        n => {
+            format!("\nNot listed: {n} on another computer, or with the same name as another bot.")
+        }
+    };
+    if bots.is_empty() {
+        let none = &format!(
+            "Orca has no bots on this computer; make one in Orca first. Nothing changed.{left_out}"
+        );
+        super::choose(ui, none, &strings(&["Back"]))?;
+        return Ok(None);
+    }
+    let old = old.filter(|old| old.host.backend().bots);
+    let user = |id: &str| {
+        (config.agents.iter())
+            .filter(|a| a.host.backend().bots && old.is_none_or(|old| old.name != a.name))
+            .find(|a| a.session.as_deref() == Some(id))
+            .map(|a| a.name.as_str())
+    };
+    let rows = bots.iter().map(|bot| {
+        let used = user(&bot.id).map_or(String::new(), |name| format!(" · already agent {name}"));
+        format!(
+            "{} · {} · {}{used}",
+            bot.name,
+            bot.kind,
+            bot.report.state.label()
+        )
+    });
+    let rows = rows.collect::<Vec<_>>();
+    let saved = old.and_then(|old| {
+        bots.iter()
+            .position(|b| Some(&b.id) == old.session.as_ref())
+    });
+    let title = format!(
+        "Which Orca bot?\nIt is saved by its Orca ID, so a new name in Orca changes nothing.{left_out}"
+    );
+    let Some(picked) = choose_saved(ui, &title, rows, saved)? else {
+        return Ok(None);
+    };
+    let bot = &bots[picked];
+    if let Some(name) = user(&bot.id) {
+        not_saved(
+            ui,
+            &format!("validation: {} is already agent {name}", bot.name),
+        )?;
+        return Ok(None);
+    }
+    Ok(Some((bot.id.clone(), bot.kind.clone())))
+}
+/// `before`, with the bots Orca told of for the first time just now as they are: their state is no
+/// news, so nothing is said and nothing rumbles for it.
+pub(super) fn without_first(
+    mut before: Vec<(String, AgentState)>,
+    agents: &Agents,
+) -> Vec<(String, AgentState)> {
+    for (name, was) in &mut before {
+        if agents.bots_first.contains(name)
+            && let Some((.., now)) = agents.states.iter().find(|a| a.0 == *name)
+        {
+            *was = *now;
+        }
+    }
+    before
+}

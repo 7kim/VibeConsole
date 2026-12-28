@@ -3714,7 +3714,7 @@ pub struct Agent {
     /// `claude`) and the folder is its workspace. herdr: `name` is herdr's agent name.
     pub host: Host,
     /// v9 ticket 102: the one Orca session (`orcaSessionId`) this agent is, when several share
-    /// its folder; None is the session of its kind in its folder.
+    /// its folder; None is the session of its kind in its folder. v9 ticket 103: an Orca bot's ID.
     #[serde(deserialize_with = "crate::config::files::nullable")]
     pub session: Option<String>,
 }
@@ -3731,6 +3731,8 @@ pub enum Host {
     T3,
     /// v9 ticket 22: a session in Rex, through its `rex` command.
     Rex,
+    /// v9 ticket 103: one of Orca's bots: a chat, with no terminal and no folder of the user's.
+    OrcaBot,
 }
 /// v9 ticket 13: what a host is and can do; callers ask this instead of comparing hosts.
 pub struct HostFacts {
@@ -3744,6 +3746,8 @@ pub struct HostFacts {
     pub workspaces: bool,
     /// It knows its agents by their names.
     pub named: bool,
+    /// v9 ticket 103: its agents are Orca's bots, each found by its ID; they have no folder.
+    pub bots: bool,
     /// VibeConsole runs its agents' threads itself.
     pub threads: bool,
     /// A prompt is a turn in the agent's folder: it needs one, and is always submitted.
@@ -3802,6 +3806,7 @@ impl Ability {
 }
 /// Built for no such host yet.
 const NOT_YET: &str = "VibeConsole can't do this yet";
+const NO_BOTS_YET: &str = "VibeConsole can't do this with a bot yet; use its chat in Orca";
 impl Host {
     /// Why `ability` is unavailable on this host; None when it works.
     pub fn cannot(self, ability: Ability) -> Option<&'static str> {
@@ -3839,13 +3844,14 @@ impl Host {
         )
     }
 
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Tmux,
         Self::Orca,
         Self::Herdr,
         Self::AppServer,
         Self::T3,
         Self::Rex,
+        Self::OrcaBot,
     ];
     /// The one place that tells hosts apart by name for what they are.
     pub const fn backend(self) -> &'static HostFacts {
@@ -3855,6 +3861,7 @@ impl Host {
             windows: false,
             workspaces: false,
             named: false,
+            bots: false,
             threads: false,
             turns: false,
             settles: false,
@@ -3936,6 +3943,22 @@ impl Host {
                 cannot: &[],
                 ..NONE
             },
+            Self::OrcaBot => &HostFacts {
+                text: "orca-bot",
+                programs: &["orca"],
+                bots: true,
+                cannot: &[
+                    (Ability::Start, NO_BOTS_YET),
+                    (Ability::Send, NO_BOTS_YET),
+                    (Ability::SendWithoutEnter, NO_BOTS_YET),
+                    (Ability::Dictate, NO_BOTS_YET),
+                    (Ability::Answer, NO_BOTS_YET),
+                    (Ability::Read, NO_BOTS_YET),
+                    (Ability::GoTo, NO_BOTS_YET),
+                    (Ability::Close, "a bot stays; pause or delete it in Orca"),
+                ],
+                ..NONE
+            },
         }
     }
     pub fn text(self) -> &'static str {
@@ -3947,7 +3970,7 @@ impl Host {
             .find(|h| h.text() == text)
             .ok_or_else(|| {
                 format!(
-                    "unknown agent host {text:?}; expected tmux, orca, herdr, app-server, t3-code or rex"
+                    "unknown agent host {text:?}; expected tmux, orca, herdr, app-server, t3-code, rex or orca-bot"
                 )
                 .into()
             })
@@ -3969,6 +3992,7 @@ impl Agent {
         }
         match self.host {
             Host::Orca => format!("Orca {}", self.launch),
+            Host::OrcaBot => format!("Orca bot {}", self.launch),
             Host::T3 => match self.launch.as_str() {
                 crate::t3::DEFAULT_MODEL => "T3 Code".into(),
                 model => format!("T3 Code {model}"),
@@ -4141,7 +4165,14 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
             return Err(at(format!("[{i}].project"))(crate::projects::NAME_RULE));
         }
         crate::status::valid_octave(agent.octave).map_err(at(format!("[{i}].octave")))?;
-        if let Some(id) = &agent.session
+        if agent.host.backend().bots {
+            if !(agent.session.as_deref()).is_some_and(crate::status::valid_id) {
+                return Err(at(format!("[{i}].session"))(format!(
+                    "agent {}: its session must be an Orca bot's ID",
+                    agent.name
+                )));
+            }
+        } else if let Some(id) = &agent.session
             && (!agent.host.backend().workspaces || !crate::status::valid_id(id))
         {
             return Err(at(format!("[{i}].session"))(format!(
@@ -4423,7 +4454,11 @@ impl Config {
     /// The agent's working directory: its project's, else the Settings default, expanded and
     /// absolute. None keeps the earlier behavior (tmux's own default). A project that is gone is
     /// an error: the agent never starts somewhere else instead.
+    /// An Orca bot has none.
     pub fn agent_directory(&self, agent: &Agent) -> Result<Option<String>> {
+        if agent.host.backend().bots {
+            return Ok(None);
+        }
         if let Some(name) = &agent.project {
             let folder = self.project_folder(name);
             return folder
