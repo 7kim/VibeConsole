@@ -226,6 +226,15 @@ class Run:
             raise AssertionError(f"{what} sent {keys}, not nothing")
 
 
+def service():
+    """The real login service's state, process ID and run state; read only."""
+    shown = subprocess.run(["systemctl", "--user", "show", "vibeconsole.service", "-p", "ActiveState,SubState,MainPID"],
+                           capture_output=True, text=True).stdout.split()
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    state = Path(runtime) / "vibeconsole/run-state"
+    return shown, state.read_text() if state.exists() else None
+
+
 def describe(sandbox):
     """A normal (not emulated) run's view of the devices; read-only, opens nothing."""
     return subprocess.run([*sandbox, BINARY, "describe"], capture_output=True, text=True,

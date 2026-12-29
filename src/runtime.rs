@@ -122,13 +122,15 @@ fn managed(path: &Path) -> Result<()> {
 /// How the journal line of a mode change starts (v9 ticket 12).
 pub const MODE_LINE: &str = "Mode: ";
 /// One line to the journal; with no journal it is dropped and the run goes on. An emulated run
-/// also keeps it in its folder's `journal.log` (v9 ticket 123). Tests never call it (they keep
+/// keeps it in its folder's `journal.log` instead (v9 tickets 123, 195). Tests never call it (they keep
 /// the lines in their script).
 #[cfg_attr(test, allow(dead_code))]
 pub fn journal(line: &str) {
     let line = line.replace('\n', " | ");
-    vibeconsole_core::emulated_log("journal.log", &line);
-    service::journal(&line);
+    match vibeconsole_core::emulated() {
+        Some(_) => vibeconsole_core::emulated_log("journal.log", &line),
+        None => service::journal(&line),
+    }
 }
 /// Output is captured: Settings calls this inside the full-screen session.
 fn systemctl(args: &[&str]) -> Result<()> {

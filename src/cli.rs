@@ -127,7 +127,7 @@ pub struct Words {
 }
 
 /// The first words an emulated run takes.
-const SESSION: [&str; 9] = [
+const EMULATED: [&str; 10] = [
     "--paused",
     "--needs-me",
     "configure",
@@ -137,6 +137,7 @@ const SESSION: [&str; 9] = [
     "run",
     "feedback-read",
     "what-works",
+    "daemon",
 ];
 
 /// Why nothing ran.
@@ -188,6 +189,11 @@ impl Cli {
             Some(_) => return None,
         })
     }
+    /// v9 ticket 195: the login service's own loop too. Nothing that sets up or changes the system.
+    pub fn may_be_emulated(&self) -> bool {
+        self.session().is_some()
+            || matches!(self.command, Some(Command::WhatWorks | Command::Daemon(_)))
+    }
 }
 
 /// What was typed, without the flags that may stand before a command.
@@ -200,10 +206,10 @@ pub fn after_flags(mut args: &[String]) -> &[String] {
     args
 }
 
-/// An emulated run given `args` after its folder, which don't open a session.
-pub fn not_a_session(args: &[String]) -> String {
+/// An emulated run given `args` after its folder, which it doesn't take.
+pub fn not_emulated(args: &[String]) -> String {
     format!(
-        "Startup: --emulated runs only a session command or what-works, not '{}'",
+        "Startup: --emulated runs only a session command, daemon or what-works, not '{}'",
         after_flags(args).join(" ")
     )
 }
@@ -213,8 +219,8 @@ pub fn refused(args: &[String]) -> Refused {
     let typed = args;
     let args = after_flags(args);
     let command = args.first().map_or("", String::as_str);
-    if emulated && args.len() < typed.len() && !SESSION.contains(&command) {
-        return Refused::Own(not_a_session(typed));
+    if emulated && args.len() < typed.len() && !EMULATED.contains(&command) {
+        return Refused::Own(not_emulated(typed));
     }
     // v7.9 ticket 280: no word, or more than one, gets the "choose …" the command's own check
     // gives a wrong word.
@@ -276,15 +282,15 @@ mod tests {
             ("startup-stop --feedback", FLAGS),
             (
                 "--emulated d nope",
-                "Startup: --emulated runs only a session command or what-works, not 'nope'",
+                "Startup: --emulated runs only a session command, daemon or what-works, not 'nope'",
             ),
             (
                 "--emulated d doctor x",
-                "Startup: --emulated runs only a session command or what-works, not 'doctor x'",
+                "Startup: --emulated runs only a session command, daemon or what-works, not 'doctor x'",
             ),
             (
                 "--emulated d --help",
-                "Startup: --emulated runs only a session command or what-works, not '--help'",
+                "Startup: --emulated runs only a session command, daemon or what-works, not '--help'",
             ),
         ] {
             assert_eq!(read(line).unwrap_err(), Refused::Own(says.into()), "{line}");
@@ -328,6 +334,25 @@ mod tests {
             ("daemon --feedback --feedback --start-flow", None),
         ] {
             assert_eq!(read(line).unwrap().session(), session, "{line}");
+        }
+        // v9 ticket 195: what an emulated run takes besides: the login service itself, no setup.
+        for (word, takes) in [
+            ("", true),
+            ("list", true),
+            ("what-works", true),
+            ("daemon", true),
+            ("install", false),
+            ("uninstall", false),
+            ("doctor", false),
+            ("startup-enable", false),
+            ("startup-start", false),
+            ("startup-stop", false),
+            ("startup-disable", false),
+            ("needs-me", false),
+            ("xbox-driver xone", false),
+        ] {
+            let cli = read(&format!("--emulated d {word}")).unwrap();
+            assert_eq!(cli.may_be_emulated(), takes, "{word}");
         }
         for line in ["--record f list", "list --record f"] {
             let cli = read(line).unwrap();

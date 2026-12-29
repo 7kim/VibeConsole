@@ -10,29 +10,18 @@ query verifies against the emulator's stored program; the login service is left 
 a normal (not emulated) run never picks the emulator's port. Nothing reaches the desktop:
 keys go to output.log, external programs to tools.log, and /dev/input is hidden from the run.
 """
-import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import Akai  # noqa: E402
-from run import Run, describe, hide, mapping  # noqa: E402
+from run import Run, describe, hide, mapping, service  # noqa: E402
 
 if not shutil.which("bwrap"):
     raise SystemExit("bwrap not found: install it (sudo dnf install bubblewrap); nothing was run.")
-
-
-def service():
-    """The login service's state, read only."""
-    active = subprocess.run(["systemctl", "--user", "is-active", "vibeconsole.service"],
-                            capture_output=True, text=True).stdout.strip()
-    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    state = Path(runtime) / "vibeconsole/run-state"
-    return active, state.read_text() if state.exists() else None
 
 
 def main():

@@ -78,7 +78,7 @@ fn help(color: bool) -> String {
                 ),
                 (
                     "--emulated <dir>",
-                    "Before a session command: test against the emulators in scripts/emulate (config in <dir>, output to <dir>/output.log, nothing reaches the desktop)".into(),
+                    "Before a session command or daemon: test against the emulators in scripts/emulate (config in <dir>, output to <dir>/output.log, nothing reaches the desktop)".into(),
                 ),
             ],
         ),
@@ -249,7 +249,8 @@ fn help(color: bool) -> String {
 /// v7.8 ticket 01: `--emulated <dir>`. Every config, state and runtime path moves into
 /// `<dir>` (HOME and XDG_RUNTIME_DIR are set before anything reads them), so the run takes
 /// no owner lock and never touches the login service, the real config or a real device.
-fn emulate(dir: &str) -> Result<()> {
+/// `service`: it stands for the login service, so programs start as from its systemd unit.
+fn emulate(dir: &str, service: bool) -> Result<()> {
     if dir.is_empty() || dir.starts_with('-') {
         return Err("Startup: --emulated needs a folder: vibeconsole --emulated <dir>".into());
     }
@@ -275,6 +276,9 @@ fn emulate(dir: &str) -> Result<()> {
             "INVOCATION_ID",
         ] {
             std::env::remove_var(name);
+        }
+        if service {
+            std::env::set_var("INVOCATION_ID", "emulated"); // as systemd does
         }
     }
     vibeconsole_core::set_emulated(dir);
@@ -312,9 +316,9 @@ fn command() -> Result<()> {
         replay::start(std::path::Path::new(file))?;
     }
     if let Some(dir) = &cli.emulated {
-        emulate(dir)?;
-        if cli.session().is_none() && !matches!(cli.command, Some(Command::WhatWorks)) {
-            return Err(cli::not_a_session(&args).into());
+        emulate(dir, matches!(cli.command, Some(Command::Daemon(_))))?;
+        if !cli.may_be_emulated() {
+            return Err(cli::not_emulated(&args).into());
         }
     }
     if cli.version {
@@ -528,7 +532,11 @@ fn command() -> Result<()> {
                     "Legacy daemon flags ignored; saved Flow setting and verified program now control startup."
                 );
             }
-            let _owner = runtime::Owner::acquire("login service")?;
+            // v9 ticket 195: an emulated run leaves the real login service alone.
+            let _owner = match cli.emulated {
+                Some(_) => None,
+                None => Some(runtime::Owner::acquire("login service")?),
+            };
             let path = config_path()?;
             recover(&path)?;
             terminal::daemon(&path, load(&path)?)
