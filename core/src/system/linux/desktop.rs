@@ -307,40 +307,51 @@ pub(crate) fn desktop(text: &str, desktops: &[&str]) -> Option<String> {
         .collect::<String>();
     (!name.is_empty()).then_some(name)
 }
-pub(crate) fn catalog_at(roots: &[PathBuf], desktops: &[&str]) -> Result<Vec<(String, String)>> {
-    fn files(dir: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
-        for item in fs::read_dir(dir)? {
-            let item = item?;
-            if item.file_type()?.is_dir() {
-                files(&item.path(), found)?;
-            } else if item.path().extension().is_some_and(|s| s == "desktop") {
-                found.push(item.path());
+/// The visible installed apps (name, launcher path) below `roots`, and what was skipped: one
+/// launcher or folder that can't be read never hides the rest.
+pub(crate) fn catalog_at(
+    roots: &[PathBuf],
+    desktops: &[&str],
+) -> (Vec<(String, String)>, Vec<String>) {
+    fn files(dir: &Path, found: &mut Vec<PathBuf>, skipped: &mut Vec<String>) {
+        let items = match fs::read_dir(dir) {
+            Ok(items) => items.collect::<Vec<_>>(),
+            Err(e) => return skipped.push(format!("{}: {e}", dir.display())),
+        };
+        for item in items {
+            match item.and_then(|item| Ok((item.path(), item.file_type()?.is_dir()))) {
+                Ok((path, true)) => files(&path, found, skipped),
+                Ok((path, _)) if path.extension().is_some_and(|s| s == "desktop") => {
+                    found.push(path);
+                }
+                Ok(_) => {}
+                Err(e) => skipped.push(format!("{}: {e}", dir.display())),
             }
         }
-        Ok(())
     }
+    let read = |path: &Path| -> Result<Option<(String, String)>> {
+        let Some(name) = desktop(&fs::read_to_string(path)?, desktops) else {
+            return Ok(None);
+        };
+        let path = path.to_str().ok_or("non-UTF8 desktop entry path")?;
+        Action::Application(path.to_owned()).validate()?;
+        Ok(Some((name, path.to_owned())))
+    };
     let mut seen = HashSet::new();
     let mut result = Vec::new();
-    for root in roots {
-        if !root.exists() {
-            continue;
-        }
+    let mut skipped = Vec::new();
+    for root in roots.iter().filter(|root| root.exists()) {
         let mut paths = Vec::new();
-        files(root, &mut paths)?;
+        files(root, &mut paths, &mut skipped);
         paths.sort();
         for path in paths {
-            let id = path.strip_prefix(root)?.to_string_lossy().replace('/', "-");
-            if !seen.insert(id) {
+            let below = path.strip_prefix(root).unwrap_or(&path);
+            if !seen.insert(below.to_string_lossy().replace('/', "-")) {
                 continue;
             }
-            let text = fs::read_to_string(&path)?;
-            if let Some(name) = desktop(&text, desktops) {
-                let path = path
-                    .to_str()
-                    .ok_or("non-UTF8 desktop entry path")?
-                    .to_owned();
-                Action::Application(path.clone()).validate()?;
-                result.push((name, path));
+            match read(&path) {
+                Ok(app) => result.extend(app),
+                Err(e) => skipped.push(format!("{}: {e}", path.display())),
             }
         }
     }
@@ -349,9 +360,13 @@ pub(crate) fn catalog_at(roots: &[PathBuf], desktops: &[&str]) -> Result<Vec<(St
             .cmp(&b.0.to_lowercase())
             .then(a.1.cmp(&b.1))
     });
-    Ok(result)
+    (result, skipped)
 }
 pub fn catalog() -> Result<Vec<(String, String)>> {
+    Ok(catalog_and_skipped().0)
+}
+/// [`catalog`], with the launchers it skipped and why, for doctor.
+pub fn catalog_and_skipped() -> (Vec<(String, String)>, Vec<String>) {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let roots = data_roots()
         .iter()
@@ -563,7 +578,7 @@ pub(crate) fn launch_request(
 pub(crate) fn listed() -> Result<Vec<(String, String)>> {
     #[cfg(test)]
     if let Some(root) = crate::stand_in() {
-        return catalog_at(&[root.join("applications")], &[]);
+        return Ok(catalog_at(&[root.join("applications")], &[]).0);
     }
     catalog()
 }

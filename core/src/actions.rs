@@ -10303,6 +10303,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// One launcher that can't be read (a link to a removed app, a file that isn't text) is
+    /// skipped and named; the others are still listed. It still hides one of the same ID below.
+    #[test]
+    fn a_launcher_that_cannot_be_read_is_skipped_and_named() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let [user, system] = ["user", "system"].map(|root| dir.join(root));
+        let app = |name: &str| format!("[Desktop Entry]\nType=Application\nName={name}\nExec=x\n");
+        for root in [&user, &system] {
+            fs::create_dir_all(root).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("removed"), user.join("gone.desktop")).unwrap();
+        fs::write(user.join("bytes.desktop"), b"[Desktop Entry]\nName=\xff\n").unwrap();
+        fs::write(user.join("good.desktop"), app("Good")).unwrap();
+        fs::write(system.join("gone.desktop"), app("Hidden by the link")).unwrap();
+        fs::write(system.join("other.desktop"), app("Other")).unwrap();
+        // A root that isn't there is no error; one that isn't a folder is.
+        let file = dir.join("not-a-folder");
+        fs::write(&file, "").unwrap();
+        let (apps, skipped) = catalog_at(&[dir.join("none"), user.clone(), file, system], &[]);
+        let names = apps.iter().map(|(name, _)| name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["Good", "Other"]);
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        for (said, name) in skipped
+            .iter()
+            .zip(["bytes.desktop", "gone.desktop", "not-a-folder"])
+        {
+            assert!(said.contains(name), "{said}");
+        }
+        assert!(skipped[1].contains("No such file"), "{skipped:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Ticket 06: a desktop ID is passed to gio as an identifier; missing, rejected and
     /// failed-to-start launches say which.
     #[test]
@@ -10323,7 +10356,7 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Hidden\nExec=x\nNoDisplay=true\n",
         )
         .unwrap();
-        let apps = catalog_at(std::slice::from_ref(&apps_dir), &["GNOME"]).unwrap();
+        let apps = catalog_at(std::slice::from_ref(&apps_dir), &["GNOME"]).0;
         let path = ptyxis.to_str().unwrap();
         let mut sent = Vec::new();
         launch_request(path, &apps, true, |args| {

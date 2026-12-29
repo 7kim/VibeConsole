@@ -1454,10 +1454,14 @@ pub fn command(command: Setup) -> Result<()> {
             }
             let path = crate::mappings::path_var();
             out.extend(prerequisites(&path));
+            let (apps, skipped) = crate::actions::catalog_and_skipped();
             out.push(format!(
                 "Applications: {} visible installed entries (none launched)",
-                crate::actions::catalog()?.len()
+                apps.len()
             ));
+            out.extend(
+                (skipped.iter()).map(|why| format!("Problem · App launcher skipped: {why}")),
+            );
             // v7.7 ticket 197: each config file and whether it loaded (reads only).
             for line in vibeconsole_core::config::report(&crate::mappings::config_path()?) {
                 out.push(line.to_string());
