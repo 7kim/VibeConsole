@@ -277,7 +277,19 @@ fn emulate(dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+/// An error is shown as its text: returned from here, Rust would print it in its debug form,
+/// with quotes and `\n` for each line break.
+fn main() -> std::process::ExitCode {
+    match command() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            note(format_args!("Error: {error}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn command() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let cli = match Cli::read(&args) {
         Ok(cli) => cli,
