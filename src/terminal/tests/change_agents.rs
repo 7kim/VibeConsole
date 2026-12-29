@@ -82,6 +82,29 @@ fn editing_an_agents_name_takes_its_pads_along() {
     assert_eq!(saved(&path), (names, vec![prompt("api2")]));
     std::fs::remove_dir_all(dir).unwrap();
 }
+/// One left by a removed agent of the new name goes; another agent's stays.
+#[test]
+fn renaming_a_herdr_agent_takes_its_star_along() {
+    let (dir, path) = setup("agent-herdr-star");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.agents[0].host = mappings::Host::Herdr;
+    config.favourites = strings(&["action:herdr:api", "action:herdr:web", "action:herdr:api2"]);
+    mappings::save_config(&path, &config).unwrap();
+    let mut ui = Script {
+        keys: [&[Enter, Character(b'2')][..], &[Enter; 6]].concat().into(),
+        ..Default::default()
+    };
+    agent_choice(&mut ui, &path, 0).unwrap();
+    let config = mappings::load_config(&path).unwrap();
+    assert_eq!(
+        config.agents[0].name,
+        "api2",
+        "{}",
+        ui.screens.join("\n----\n")
+    );
+    assert_eq!(config.favourites, ["action:herdr:api2", "action:herdr:web"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 /// Box 4, and what the row refuses.
 #[test]
 fn one_sentence_in_0_ai_becomes_one_change_with_a_preview() {
