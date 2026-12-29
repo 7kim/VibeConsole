@@ -1127,10 +1127,16 @@ fn herdr_said(output: &std::process::Output) -> Option<String> {
 static HERDR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// Whether herdr has answered since the start, or isn't there to. Asks it.
 pub(crate) fn herdr_heard() -> bool {
+    if !crate::herdr::core() {
+        herdr_list();
+    }
+    herdr_told()
+}
+/// The same, without a question to `herdr agent list` (v9 ticket 188).
+pub(crate) fn herdr_told() -> bool {
     if crate::herdr::core() {
         return crate::herdr::seen("").is_some();
     }
-    herdr_list();
     !crate::actions::on_path("herdr") || HERDR.lock().is_ok_and(|last| last.is_some())
 }
 /// What `tmux` says of `agents` (busy, finished, or with an old report): those whose window is

@@ -181,6 +181,9 @@ pub(super) struct Refresh {
     asked_layout: Ask<Layout>,
     layout_at: Option<Instant>,
     pub(super) layout: Option<Layout>,
+    /// Tests: what Orca last said, for "What needs me?".
+    #[cfg(test)]
+    pub(super) orca_told: vibeconsole_core::session::agents::OrcaTold,
     /// Tests: the desktop asked instead of `gdbus`, `gsettings` and `tmux`.
     #[cfg(test)]
     pub(super) desktop: Option<Gdbus>,

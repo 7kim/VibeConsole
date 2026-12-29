@@ -4947,7 +4947,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
                 steps: steps.into(),
                 ..Play::default()
             });
-            // Live's view switch and the themes are handled in place; Esc then leaves.
+            // Live's view switch, What needs me? and the themes are handled in place; Esc then leaves.
             if let Some(id) = command_menu(&mut ui).unwrap() {
                 ids.push(id);
             }
@@ -12240,7 +12240,7 @@ fn every_kind_saves_through_every_family_it_offers() {
             18 => vec![Enter; 3], // v7.8 ticket 14: Firefox, New tab, fire when
             19 => vec![Enter, Enter], // v7.9 ticket 107: Effort knob, the agent
             20 => vec![Enter, Enter], // Voice: Hold to talk, fire when
-            21 => vec![Enter],    // v7.9 ticket 36: Answer the waiting agent, fire when
+            21 => vec![Enter, Enter], // v7.9 ticket 36: Answer the waiting agent, fire when
             22 => vec![Enter; 3], // v9 ticket 01: the password, how it ends, fire when
             23 => vec![Enter; 4], // v9 ticket 23: Codex app, the prompt, the project's folder, fire when
             24 => vec![Enter, Enter], // v9 ticket 166: the only Rex agent, fire when
@@ -37888,3 +37888,4 @@ mod skill_pad;
 mod t3_code;
 mod transitions;
 mod varlock;
+mod what_needs_me;

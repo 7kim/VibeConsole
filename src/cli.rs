@@ -21,6 +21,9 @@ pub struct Cli {
     pub emulated: Option<String>,
     #[arg(long)]
     paused: bool,
+    /// v9 ticket 188: opens the session on "What needs me?"; the login service's press runs it.
+    #[arg(long)]
+    needs_me: bool,
     #[arg(short, long)]
     pub help: bool,
     #[arg(short = 'V', short_alias = 'v', long, alias = "v")]
@@ -124,8 +127,9 @@ pub struct Words {
 }
 
 /// The first words an emulated run takes.
-const SESSION: [&str; 8] = [
+const SESSION: [&str; 9] = [
     "--paused",
+    "--needs-me",
     "configure",
     "list",
     "detect",
@@ -148,12 +152,18 @@ impl Cli {
     pub fn read(args: &[String]) -> Result<Self, Refused> {
         let words = std::iter::once("vibeconsole").chain(args.iter().map(String::as_str));
         match Self::try_parse_from(words) {
-            // These three stand alone; only an emulated run may be paused.
+            // These stand alone; only an emulated run may be paused.
             Ok(cli)
-                if [cli.command.is_some(), cli.paused, cli.help, cli.version]
-                    .iter()
-                    .filter(|given| **given)
-                    .count()
+                if [
+                    cli.command.is_some(),
+                    cli.paused,
+                    cli.needs_me,
+                    cli.help,
+                    cli.version,
+                ]
+                .iter()
+                .filter(|given| **given)
+                .count()
                     > 1
                     || (cli.help || cli.version) && cli.emulated.is_some() =>
             {
@@ -167,6 +177,7 @@ impl Cli {
     pub fn session(&self) -> Option<&'static str> {
         Some(match self.command {
             None if self.paused => "--paused",
+            None if self.needs_me => vibeconsole_core::actions::NEEDS_ME_PAGE,
             None => "session",
             Some(Command::Configure) => "configure",
             Some(Command::List) => "list",
@@ -289,6 +300,7 @@ mod tests {
             "--help doctor",
             "help me",
             "--paused --help",
+            "--paused --needs-me",
             "-h -V",
         ] {
             assert_eq!(read(line).unwrap_err(), Refused::Unknown(line.into()));
@@ -305,6 +317,8 @@ mod tests {
         for (line, session) in [
             ("", Some("session")),
             ("--paused", Some("--paused")),
+            (vibeconsole_core::actions::NEEDS_ME_PAGE, Some("--needs-me")),
+            ("needs-me", None),
             ("configure", Some("configure")),
             ("feedback-read", Some("feedback-read")),
             ("--emulated d --paused", Some("--paused")),

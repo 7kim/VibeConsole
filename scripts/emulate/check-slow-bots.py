@@ -50,7 +50,7 @@ def commands():
         print("ok: needs-me and catch-up tell what the bots of a slow Orca do")
         shim.write_text("#!/bin/sh\nexit 1\n")
         start = time.monotonic()
-        assert "Orca gave no usable answer" in run("needs-me")
+        assert "No usable answer from Orca yet" in run("needs-me")
         assert time.monotonic() - start < 2
         print("ok: an Orca that fails says so at once")
 

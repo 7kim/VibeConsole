@@ -91,6 +91,7 @@ pub fn word(mapping: &crate::mappings::Mapping) -> String {
         | Action::HerdrWindow(_)
         | Action::CodexChat(_)
         | Action::OpenVibeConsole
+        | Action::WhatNeedsMe
         | Action::Project(_)) => action.description(),
     }
 }

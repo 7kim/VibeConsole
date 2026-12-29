@@ -157,7 +157,7 @@ Highlight commands with Up/Down and press Enter. These are menu entries, not she
 |---|---|
 | 1 Live | Resume or Pause, Release all, Quit, Quit until next login; your agents; Other agents, the ones VibeConsole didn't start |
 | 2 Mappings | `/configure` (learn controls; edit, save or remove assignments), `/list`, Favourites, Presets, Undo last change, History, Reload from disk, Reset settings |
-| 3 Agents | Agents (add, edit or remove; prompts; Claude Code and Codex status hooks), Install agents, Install /skills, Status lights, their sources and patterns, Default agent directory, the app tmux agents are shown in |
+| 3 Agents | What needs me? (who waits on you, the oldest first, then the rest; a pad or button can open it), Agents (add, edit or remove; prompts; Claude Code and Codex status hooks), Install agents, Install /skills, Status lights, their sources and patterns, Default agent directory, the app tmux agents are shown in |
 | 4 Prompts | Saved prompts and sequences |
 | 5 Devices | `/prog-select` and `/program-name` (Akai and Xbox), `/feedback-idle`, `/feedback-check`, `/detect`, `/get`, `/practice` (lists what each press would do; sends nothing; ← → try another app profile), MIDI device, Hard-press level, add or remove a button device |
 | 6 Apps & profiles | App profiles, and Ask Claude for a profile |
@@ -381,6 +381,7 @@ Use `./target/debug/vibeconsole` for the current local build. After installation
 | `vibeconsole` | Interactive session with automatic detection and running intent |
 | `vibeconsole --paused` | Interactive detection with output explicitly paused |
 | `vibeconsole run` | Start the interactive run workflow |
+| `vibeconsole --needs-me` | Interactive session, opened on What needs me? in 3 Agents. What the button "What needs me?" starts from the login service |
 | `vibeconsole list` | Read saved assignments without opening MIDI |
 | `vibeconsole detect` | Direct Note/event detection view |
 | `vibeconsole get` | Direct Note inspection in the original context; use interactive `/get` for others |

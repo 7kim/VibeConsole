@@ -3,6 +3,7 @@
 use super::agent_state::said;
 use super::*;
 use serde_json::Value;
+use vibeconsole_core::session::agents::OrcaTold;
 
 /// Orca's recorded replies: (`bot list`, `worktree ps`).
 fn recorded() -> (Value, Value) {
@@ -556,12 +557,50 @@ fn the_list_of_what_needs_you_agrees_with_the_agents_page_in_every_state() {
         "{text}"
     );
 
+    // v9 ticket 188: the page lists the same, from what the session was told.
+    ui.at_menu = true;
+    ui.read_view(None);
+    ui.refresh.orca_told = OrcaTold {
+        ps: std::sync::Arc::new(ps.clone()),
+        live: true,
+        bots: vibeconsole_core::bots::read(&list.to_string(), Some(&ps.to_string())),
+    };
+    let before = ui.agents.states.clone();
+    // Each line as the command prints it, without its marks and its remark on quoted titles.
+    let lines = |text: &str| {
+        let lines = text.lines().filter(|l| !l.starts_with("The quoted titles"));
+        let plain = |l: &str| l.trim_start_matches("- ").trim_end_matches(':').to_owned();
+        lines.map(plain).collect::<Vec<_>>()
+    };
+    let page = |ui: &mut Terminal| {
+        ui.what_needs_me();
+        ui.follow_needs();
+        let panes = ui.pages.rows(2, &ui.page_run(2));
+        assert_eq!(panes.len(), 1);
+        let rows = panes.into_iter().flat_map(|(_, rows)| rows);
+        rows.flat_map(|row| row.lines).collect::<Vec<_>>()
+    };
+    assert_eq!(page(&mut ui), lines(&text));
+    assert_eq!(ui.agents.states, before, "looking changes no state");
+    assert!(before.iter().any(|(.., s)| *s == AgentState::Finished));
+
+    // A title that would draw on the screen is cleaned; one without an answer is named.
+    let mut told = ps.clone();
+    told["result"]["worktrees"][0]["agents"][0]["conversationName"] =
+        "Lo\u{1b}[31m\u{200B}gin\npage".into();
+    ui.refresh.orca_told.ps = told.into();
+    let shown = page(&mut ui).join("\n");
+    assert!(shown.contains("\"Lo[31mgin page\""), "{shown}");
+    ui.refresh.orca_told = OrcaTold::default();
+    let shown = page(&mut ui).join("\n");
+    assert!(shown.contains("No usable answer from Orca yet"), "{shown}");
+
     // Without Orca its agents are unknown, and it is said.
     let text = look(&|_| None).needs();
     assert!(
         text.contains("- agree-working · Orca bot claude · — · STATUS UNKNOWN"),
         "{text}"
     );
-    assert!(text.contains("Orca gave no usable answer"), "{text}");
+    assert!(text.contains("No usable answer from Orca yet"), "{text}");
     std::fs::remove_dir_all(dir).unwrap();
 }

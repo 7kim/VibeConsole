@@ -58,6 +58,10 @@ fn help(color: bool) -> String {
                 ),
                 ("--paused", "Open the session paused".into()),
                 (
+                    "--needs-me",
+                    "Open the session on 3 Agents' page What needs me?".into(),
+                ),
+                (
                     "configure",
                     "Learn a pad, knob or joystick and assign it".into(),
                 ),
@@ -604,7 +608,10 @@ fn session(word: &str, emulated: bool) -> Result<()> {
         recover(&path)?;
         Some(owner)
     };
-    if matches!(word, "session" | "configure" | "--paused" | "detect") {
+    if matches!(
+        word,
+        "session" | "configure" | "--paused" | actions::NEEDS_ME_PAGE | "detect"
+    ) {
         return terminal::start(&path, mappings, word);
     }
     println!("Configuration: {}", path.display());
@@ -755,7 +762,13 @@ mod tests {
         let plain = super::help(false);
         let cli = <super::Cli as clap::CommandFactory>::command();
         let commands = cli.get_subcommands().filter(|c| !c.is_hide_set());
-        let flags = ["--paused", "--emulated", "--help", "--version"];
+        let flags = [
+            "--paused",
+            "--needs-me",
+            "--emulated",
+            "--help",
+            "--version",
+        ];
         for command in commands.map(|c| c.get_name()).chain(flags) {
             assert!(plain.contains(command), "{command} missing from help");
         }

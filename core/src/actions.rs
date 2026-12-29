@@ -152,6 +152,9 @@ impl Step {
             Self::Do(Action::Project(_)) => {
                 Err("a project action needs its own control, not a step".into())
             }
+            Self::Do(Action::WhatNeedsMe) => {
+                Err("What needs me? needs its own control, not a step".into())
+            }
             Self::Do(action) => action.validate(),
             _ => Ok(()),
         }
@@ -330,6 +333,9 @@ pub enum Action {
     /// v7.9 ticket 25 (mappings v6): from the login service, open the terminal session in a
     /// visible terminal; from a terminal session, say it's already open (the session decides).
     OpenVibeConsole,
+    /// v9 ticket 188 (mappings v30): the page "What needs me?" of 3 Agents. The session shows
+    /// it; from the login service, VibeConsole opens on it.
+    WhatNeedsMe,
     /// v9 ticket 01 (mappings v23): type the password saved by this name, then Enter when
     /// `enter`. The session asks for the PIN and types it; the worker never sees it.
     Password {
@@ -876,6 +882,7 @@ impl Action {
                 | Self::AppToggle { .. }
                 | Self::AppToggleQuit(_)
                 | Self::OpenVibeConsole
+                | Self::WhatNeedsMe
                 | Self::Playwright(_)
                 | Self::System(
                     System::Settings(_)
@@ -1524,6 +1531,7 @@ impl Action {
             Self::SettleAgent { .. } => "settle-agent".into(),
             Self::Answer => "answer".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
+            Self::WhatNeedsMe => "what-needs-me".into(),
             Self::Password { name, enter } => {
                 format!("password:{name}{}", if *enter { ":enter" } else { "" })
             }
@@ -1734,6 +1742,7 @@ impl Action {
             }
             "answer" => Self::Answer,
             "open-vibeconsole" => Self::OpenVibeConsole,
+            "what-needs-me" => Self::WhatNeedsMe,
             _ if value.starts_with("app:") => Self::Application(value[4..].into()),
             _ if value.starts_with("app-toggle:minimize+hold-quit:") => {
                 Self::AppToggleQuit(value["app-toggle:minimize+hold-quit:".len()..].into())
@@ -1956,6 +1965,7 @@ impl Action {
             Self::SettleAgent { agent } => format!("Settle {agent}'s thread"),
             Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
+            Self::WhatNeedsMe => "What needs me?".into(),
             Self::Password { name, enter } => format!(
                 "Type the saved password {name}{}",
                 if *enter { ", then Enter" } else { "" }
@@ -3703,12 +3713,15 @@ fn open_terminal_unless(cancelled: &dyn Fn() -> bool) -> Result<()> {
     *opened = Some(Instant::now());
     Ok(())
 }
+/// v9 ticket 188: the flag that opens the session on the page "What needs me?".
+pub const NEEDS_ME_PAGE: &str = "--needs-me";
 /// v7.9 ticket 25: Open VibeConsole: this program's terminal session in a visible terminal,
 /// its own unit, so it outlives the login service it pauses. Each argument one argument.
-fn open_vibeconsole() -> Result<String> {
+fn open_vibeconsole(page: Option<&str>) -> Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe.to_str().ok_or("VibeConsole's path is not text")?;
-    open_terminal_running(&[exe])?;
+    let argv = [Some(exe), page].into_iter().flatten().collect::<Vec<_>>();
+    open_terminal_running(&argv)?;
     Ok("VibeConsole opened in a terminal; it takes over from the login service".into())
 }
 
@@ -5451,7 +5464,8 @@ fn perform(
             let (node, confirmed) = flow_keyboard.ok_or("keyboard has not been registered")?;
             crate::flow::start_or_repair(node, &cancelled, confirmed)
         }
-        Action::OpenVibeConsole => open_vibeconsole(),
+        Action::OpenVibeConsole => open_vibeconsole(None),
+        Action::WhatNeedsMe => open_vibeconsole(Some(NEEDS_ME_PAGE)),
         Action::AppToggleQuit(path) => app_toggle(
             path,
             false,
@@ -5703,7 +5717,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 37] = [
+pub const ACTION_FORMS: [(&str, &str); 38] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -5790,6 +5804,10 @@ pub const ACTION_FORMS: [(&str, &str); 37] = [
         "Open VibeConsole: from the login service, the terminal session in a visible terminal",
     ),
     (
+        "what-needs-me",
+        "What needs me?: VibeConsole's list of who waits on you, the oldest first, then the rest; from the login service, VibeConsole opens on it",
+    ),
+    (
         "orca-jump:claude:/tmp",
         "Jump to an agent in Orca IDE for a folder",
     ),
@@ -5874,6 +5892,7 @@ impl Action {
             Self::SettleAgent { .. } => "settle-agent",
             Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
+            Self::WhatNeedsMe => "what-needs-me",
             Self::OrcaJump { .. } => "orca-jump",
             Self::AppToggleQuit(_) => "app-toggle-quit",
             Self::AppQuit(_) => "app-quit",
@@ -7122,7 +7141,7 @@ mod tests {
             }
             .moves_front()
         );
-        assert!(Action::OpenVibeConsole.moves_front());
+        assert!(Action::OpenVibeConsole.moves_front() && Action::WhatNeedsMe.moves_front());
         assert!(Action::System(System::LogOut).moves_front());
         assert!(!Action::System(System::DarkStyle(true)).moves_front());
         // Which terminal shows tmux isn't chosen: said, and the keys go on as before.
@@ -10721,7 +10740,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        assert_eq!(families.len(), 35, "{families:?}");
+        assert_eq!(families.len(), 36, "{families:?}");
     }
 }
 
@@ -10914,6 +10933,42 @@ mod ensure_tests {
                 if pause { vec![] } else { vec!["second"] }
             );
         }
+    }
+
+    /// v9 ticket 188: under the login service both open this program in a terminal, What needs
+    /// me? on its page. The terminal is a stand-in that keeps what it was given.
+    #[test]
+    fn the_login_service_opens_vibeconsole_and_what_needs_me_on_its_page() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-page-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _stand_in = crate::StandIn::set(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("applications")).unwrap();
+        let entry = "[Desktop Entry]\nType=Application\nName=Terminal\nExec=ptyxis\nX-ExecArg=--\nCategories=TerminalEmulator;\n";
+        fs::write(root.join("applications/ptyxis.desktop"), entry).unwrap();
+        let log = root.join("argv");
+        // In a unit (CI, the service) systemd-run starts it: the same words come last.
+        for program in ["ptyxis", "systemd-run"] {
+            let keep = format!("printf '%s\\n' \"$@\" > {}\n", log.display());
+            fs::write(root.join("bin").join(program), keep).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (action, page) in [
+            (Action::OpenVibeConsole, None),
+            (Action::WhatNeedsMe, Some("--needs-me")),
+        ] {
+            let said = perform(&action, None, &|| false, &|_| Ok(())).unwrap();
+            assert!(
+                said.starts_with("VibeConsole opened in a terminal"),
+                "{said}"
+            );
+            let given = fs::read_to_string(&log).unwrap();
+            let after = given
+                .lines()
+                .skip_while(|word| *word != exe.to_str().unwrap());
+            assert_eq!(after.skip(1).collect::<Vec<_>>(), Vec::from_iter(page));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// v9 ticket 185: a prompt that starts its Rex agent, through a stand-in `rex` that keeps

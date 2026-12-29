@@ -1,11 +1,95 @@
 //! The needs-me button (Answer the waiting agent): the agents waiting on the user, on every host,
-//! one after another.
+//! one after another. And the page "What needs me?" (v9 ticket 188), which only lists them.
 
-use super::{AnswerTarget, Terminal, mappings};
+use super::{AGENT, AgentRow, Open};
+use super::{AnswerTarget, Pages, STATUS_EVERY, Terminal, mappings};
 use crate::{Result, actions::Action, status::AgentState};
 use std::time::Instant;
+use vibeconsole_core::needs::Needs;
+
+/// An agent row by its host, name and folder.
+type Whose = (Option<mappings::Host>, String, Option<String>);
 
 impl Terminal {
+    /// v9 ticket 188: a press of What needs me? in a terminal session. The command list opens the
+    /// page at its next turn, so a key read meanwhile can't act on rows not yet drawn.
+    pub(super) fn what_needs_me(&mut self) {
+        if self.at_menu {
+            self.needs_wanted = true;
+        } else {
+            self.notice = "What needs me? not opened: the screen that is open stays as it is. Leave it, then press again".into();
+        }
+    }
+    /// The command list's turn: opens the page when it was asked for, and keeps an open one fresh.
+    pub(super) fn follow_needs(&mut self) {
+        if std::mem::take(&mut self.needs_wanted) {
+            if self.pages.needs_agents(self.tab).is_none() {
+                self.tab_rows[self.tab] = self.menu;
+                self.menu = 0;
+            }
+            (self.tab, self.pages.focus) = (2, false);
+            self.read_needs();
+            if self.agents.states.is_empty() {
+                // A session that starts on the page read none yet. With the page open this
+                // leaves Orca's folder check out.
+                self.refresh_agent_states();
+                self.read_needs();
+            }
+        } else if (self.pages.needs.as_ref()).is_some_and(|(_, at)| at.elapsed() >= STATUS_EVERY) {
+            self.read_needs();
+        }
+    }
+    /// Only from what the session knows: no host is asked and no state changes.
+    fn read_needs(&mut self) {
+        #[cfg(not(test))]
+        let told = vibeconsole_core::session::agents::orca_told();
+        #[cfg(test)]
+        let told = self.refresh.orca_told.clone();
+        let on = self.needs_places().into_iter().nth(self.menu).flatten();
+        let Pages { view, needs, .. } = &mut self.pages;
+        let config = view.get_or_insert_default();
+        let list = Needs::known(&mut self.agents, &self.lights, config, told);
+        *needs = Some((list, Instant::now()));
+        // The cursor stays on its agent when the order changes.
+        let places = self.needs_places();
+        if let Some(at) = places.iter().position(|p| on.is_some() && *p == on) {
+            self.menu = at;
+        }
+    }
+    /// Which agent each row of the page is, as the cursor counts them.
+    fn needs_places(&self) -> Vec<Option<Whose>> {
+        let Some(agents) = self.pages.needs_agents(self.tab) else {
+            return Vec::new();
+        };
+        let rows = self.tab_panes(self.tab, 80, usize::MAX).into_iter();
+        rows.flat_map(|(_, rows)| rows)
+            .map(|(_, open)| match open {
+                Some(Open::Agent(n)) => agents.get(n),
+                _ => None,
+            })
+            .map(|row| row.map(|r| (r.host, r.name.clone(), r.folder.clone())))
+            .collect()
+    }
+    /// Back to 3 Agents' own rows.
+    pub(super) fn leave_needs(&mut self) {
+        if self.pages.needs.take().is_some() {
+            self.menu = self.tab_rows[self.tab];
+            self.read_view(None);
+        }
+    }
+    /// Enter on an agent of the page: what 3 Agents offers for it. A command: one of 3 Agents' own
+    /// rows was picked, and that command does it.
+    pub(super) fn needs_agent(&mut self, row: &AgentRow) -> Option<usize> {
+        let listed = self.pages.view.as_ref().filter(|_| row.host.is_some());
+        let index = listed.and_then(|c| c.agents.iter().position(|a| a.name == row.name));
+        if let Some(index) = index {
+            return self.agent_page(AGENT + index).then_some(AGENT + index);
+        }
+        if let Err(error) = self.agent_buttons(row, Vec::new()) {
+            self.notice = error.to_string();
+        }
+        None
+    }
     /// v7.9 ticket 36: the agents waiting on the user, on every host (v9 ticket 19), a decision
     /// before input, the longest wait first.
     pub(super) fn waiting_agents(&self) -> Vec<(String, String, AgentState, mappings::Host)> {

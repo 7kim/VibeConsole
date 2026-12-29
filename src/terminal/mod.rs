@@ -7,6 +7,7 @@ mod dictation;
 mod history;
 mod insights;
 mod needs_me;
+mod once;
 mod orca_bots;
 mod page_data;
 mod page_rows;
@@ -43,6 +44,7 @@ use agent_buttons::{AgentDo, EnterHold, own_row, tmux_app_menu, tmux_popup_menu}
 use change_input::change_input;
 use dictation::{check, dictation_health, dictation_menu, shortcut_menu};
 use history::*;
+use once::*;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
 use projects::*;
 use prompts::*;
@@ -942,6 +944,8 @@ struct Terminal {
     quit_note: String,
     /// How the last Live row was opened: Enter, a click, or Find (it put the cursor there).
     opened_by: Opener,
+    /// v9 ticket 188: the page "What needs me?" was asked for.
+    needs_wanted: bool,
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
     dictation_capture: Option<(Control, DictationCapture)>,
@@ -2252,6 +2256,7 @@ impl Terminal {
             xbox_notice: String::new(),
             quit_note: String::new(),
             opened_by: Opener::Enter,
+            needs_wanted: false,
             #[cfg(not(test))]
             handy_running: crate::actions::handy_running,
             #[cfg(test)]
@@ -2780,6 +2785,14 @@ impl Terminal {
                 self.draw(&text).inspect_err(|_| self.at_menu = true)?;
                 match self.key().inspect_err(|_| self.at_menu = true)? {
                     Some(Key::Escape) => break None,
+                    // v9 ticket 188: the session's own; it opens once Find is closed.
+                    Some(Key::Enter)
+                        if (actions.get(at))
+                            .is_some_and(|(_, a)| *a == crate::actions::Action::WhatNeedsMe) =>
+                    {
+                        self.needs_wanted = true;
+                        break None;
+                    }
                     Some(Key::Enter) => {
                         if let Some((label, action)) = actions.get(at) {
                             self.notice = if self.output.is_some()
@@ -4114,6 +4127,10 @@ impl Terminal {
                     // runs, so this one is the session to open.
                     if action == crate::actions::Action::OpenVibeConsole && !self.service() {
                         self.notice = "VibeConsole is already open in a terminal".into();
+                        return Ok(());
+                    }
+                    if action == crate::actions::Action::WhatNeedsMe && !self.service() {
+                        self.what_needs_me();
                         return Ok(());
                     }
                     let places = || {
@@ -20859,52 +20876,13 @@ fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
         },
     }
 }
-/// v7.7 ticket 155: "What moved in 7.7": one line per old name (`old → tab`), a list that
-/// scrolls; Enter on a line returns its tab, Esc closes.
-fn what_moved(ui: &mut impl Ui) -> Result<Option<usize>> {
-    let lines = MOVED
-        .iter()
-        .map(|(old, tab, _)| format!("{old} → {}", TABS[*tab].0))
-        .collect::<Vec<_>>();
-    let title = "What moved in 7.7: every command and setting is still here, on a tab. Enter goes there · Esc closes · Find (/) knows the old names · again from 8 System › About";
-    Ok(choose(ui, title, &lines)?.map(|index| MOVED[index].1))
-}
-/// v7.7 ticket 155: "What moved in 7.7" once: shown while the config hasn't seen it (a v32
-/// or older file, or `seen-7.7 off`); closing it saves `seen-7.7 on` (an atomic save; a
-/// failed save shows it again next time). Returns the tab picked in it, if any.
-fn what_moved_once(ui: &mut impl Ui, path: &Path) -> Result<Option<usize>> {
-    let mut config = mappings::load_config(path)?;
-    if config.look.seen_moved {
-        return Ok(None);
-    }
-    let picked = what_moved(ui)?;
-    config.look.seen_moved = true;
-    mappings::save_config(path, &config)?;
-    Ok(picked)
-}
-/// v7.9 ticket 315: the first start after the update marks it seen (an atomic save; a failed
-/// save tries again next time) and, when the Xbox button's tap is mapped without its hold,
-/// says a hold now locks. A config that loaded a value as its default (`look.notice`) isn't
-/// saved over: it tries again next time.
-fn xbox_lock_notice_once(path: &Path) -> Result<Option<&'static str>> {
-    let mut config = mappings::load_config(path)?;
-    if config.look.seen_xbox_lock {
-        return Ok(None);
-    }
-    config.look.seen_xbox_lock = true;
-    if config.look.notice.is_none() {
-        mappings::save_config(path, &config)?;
-    }
-    Ok(mappings::xbox_tap_keeps_lock(&config).then_some(
-        "Xbox button: holding it 1 s now locks the profile even with its tap mapped; map its hold to turn the lock off",
-    ))
-}
 /// The tabbed command screen (v7.7 ticket 150). Tab / → next tab, Shift+Tab / ← previous,
 /// 1–9 and 0 jump; ↑↓ move through the tab's rows and wrap. Switching tabs is not a
 /// transition: nothing is released or drained, and controls keep firing. Esc quits as before.
 /// On Live (ticket 151) and 3 Agents Enter on an agent offers what to do with it (v9 tickets 24, 173); the view switch saves at once.
 fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
     loop {
+        ui.follow_needs(); // v9 ticket 188
         // Keep the displayed Problems rows stable until the key for this frame is handled.
         if ui.tab == 7 {
             if ui
@@ -20924,10 +20902,12 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         let targets = (ui.tab_panes(ui.tab, 80, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries.into_iter().map(|(_, open)| open))
             .collect::<Vec<_>>();
-        let agents = if ui.tab == 0 {
-            ui.agent_rows()
-        } else {
-            Vec::new()
+        let needs = ui.pages.needs_agents(ui.tab);
+        let in_needs = needs.is_some();
+        let agents = match needs {
+            Some(agents) => agents,
+            None if ui.tab == 0 => ui.agent_rows(),
+            None => Vec::new(),
         };
         let opens = targets.iter().map(Option::is_some).collect::<Vec<_>>();
         // v7.7 ticket 205: until a key reaches Live, a stray Enter goes to the most urgent
@@ -20984,6 +20964,9 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         if ui.tab == 0 && key.is_some() {
             ui.live_start = false;
         }
+        if ui.needs_wanted {
+            continue; // a press opens it now: this key was for the screen before
+        }
         let tab = match key {
             Some(Key::Tab | Key::Right | Key::PageDown) => (ui.tab + 1) % TABS.len(),
             Some(Key::BackTab | Key::Left | Key::PageUp) => (ui.tab + TABS.len() - 1) % TABS.len(),
@@ -20998,8 +20981,14 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
             }
             Some(Key::Enter) if ui.modes.wanted_run() == running => {
                 match targets[ui.menu] {
+                    Some(Open::Command(NEEDS_ME)) => ui.needs_wanted = true,
                     Some(Open::Command(command)) => {
                         if ui.agent_page(command) {
+                            return Ok(Some(command));
+                        }
+                    }
+                    Some(Open::Agent(number)) if in_needs => {
+                        if let Some(command) = agents.get(number).and_then(|a| ui.needs_agent(a)) {
                             return Ok(Some(command));
                         }
                     }
@@ -21070,6 +21059,10 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 ui.menu = 0;
                 continue;
             }
+            Some(Key::Escape) if in_needs => {
+                ui.leave_needs();
+                continue;
+            }
             Some(Key::Character(b'z')) => {
                 ui.pages.focus = !ui.pages.focus;
                 ui.menu = 0;
@@ -21099,6 +21092,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 continue;
             }
             Some(Key::Character(b'/')) => {
+                ui.leave_needs(); // Find knows 3 Agents' own rows
                 ui.find()?;
                 continue;
             }
@@ -21106,7 +21100,10 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         };
         // v7.7 ticket 177: back on a tab, its row again (the loop moves it on when that row no
         // longer opens anything).
-        ui.tab_rows[ui.tab] = ui.menu;
+        if !in_needs {
+            ui.tab_rows[ui.tab] = ui.menu;
+        }
+        ui.pages.needs = None;
         ui.tab = tab;
         ui.menu = ui.tab_rows[tab];
         ui.read_view(None); // 7 Xbox reads its rows when opened
@@ -21188,7 +21185,9 @@ fn session_in(
     if !flow.is_empty() {
         ui.status_notice(flow);
     }
-    if (initial == "run" || initial == "session") && flow_ready {
+    // v9 ticket 188: a press under the login service opened VibeConsole on this page.
+    ui.needs_wanted = initial == crate::actions::NEEDS_ME_PAGE;
+    if (initial == "run" || initial == "session" || ui.needs_wanted) && flow_ready {
         ui.wants_run(ModeCause::Started);
         // v7.8 ticket 72: after open_gamepad's notice (gilrs sends no Connected for a
         // controller already there, so it is the only one that says so).
@@ -21209,7 +21208,7 @@ fn session_in(
     }
     // v7.7 ticket 155: after updating, where everything went, once.
     match what_moved_once(ui, path) {
-        Ok(Some(tab)) => ui.tab = tab,
+        Ok(Some(tab)) => (ui.tab, ui.needs_wanted) = (tab, false),
         Ok(None) => {}
         // v7.9 ticket 315: after, not over, the start's notices (the Xbox lock one shows once).
         Err(error) => {

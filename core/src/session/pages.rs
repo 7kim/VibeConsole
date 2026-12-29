@@ -8,6 +8,7 @@ use super::families::favourite_rows;
 use super::lights::Lights;
 use super::run_mode::Modes;
 use crate::mappings::{self, Mapping};
+use crate::needs::{NO_AGENT, NOBODY_WAITS, Needs};
 use crate::status::{AgentState, Spoken};
 use crate::usage::OfProject;
 use crate::{Control, Result, Stage, staged as stage};
@@ -74,6 +75,8 @@ pub struct Pages {
     pub map_layer: u8,
     /// v7.7 ticket 161: `z` Focus: only the agents that need you.
     pub focus: bool,
+    /// v9 ticket 188: 3 Agents shows "What needs me?", this list, read at this time.
+    pub needs: Option<(Needs, Instant)>,
 }
 /// The run as it is now, for the pages that show it.
 pub struct Run<'a> {
@@ -139,6 +142,7 @@ impl Default for Pages {
             map_bank_b: false,
             map_layer: 1,
             focus: false,
+            needs: None,
         }
     }
 }
@@ -307,6 +311,7 @@ pub const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
 pub const PROJECTS: usize = SETTING + 24; // v9 ticket 17
 pub const TMUX_POPUP: usize = SETTING + 25; // v9 ticket 24
 pub const WHAT_WORKS: usize = SETTING + 26; // v9 ticket 28
+pub const NEEDS_ME: usize = SETTING + 28; // v9 ticket 188: a view of 3 Agents, no command
 pub const DICTATION_CHECK: usize = SETTING + 27; // v9 ticket 06
 pub const CLOSES: &str = "closes when finished";
 /// The pop-up switch for tmux and Rex agents, in words.
@@ -430,6 +435,13 @@ pub const TABS: [(&str, TabRows); 10] = [
     (
         "3 Agents",
         &[
+            (
+                "What needs me?",
+                Some((
+                    NEEDS_ME,
+                    "Who waits on you, the oldest first, then what finished, is paused, unknown or works.",
+                )),
+            ),
             ("Agents · tmux attach -t vibe", None),
             (
                 "Agents",
@@ -703,6 +715,35 @@ pub fn tab_rows(tab: usize, running: bool) -> Vec<(&'static str, Option<(usize, 
             _ => (name, target),
         })
         .collect()
+}
+
+/// v9 ticket 188: "What needs me?", in the words of `vibeconsole needs-me`.
+fn needs_rows(needs: &Needs) -> Vec<Pane> {
+    let note = |text: &str| Row::new(Kind::Note, text, None);
+    let mut rows = Vec::new();
+    if needs.nobody_waits() {
+        rows.push(note(NOBODY_WAITS));
+    }
+    let mut number = 0;
+    for (title, agents) in &needs.groups {
+        rows.push(Row::new(Kind::Heading, *title, None));
+        for (_, line) in agents {
+            rows.push(Row::new(
+                Kind::Plain,
+                line.as_str(),
+                Some(Open::Agent(number)),
+            ));
+            number += 1;
+        }
+    }
+    if needs.groups.is_empty() {
+        rows.push(note(NO_AGENT));
+    }
+    rows.extend(needs.unsaid.iter().map(|line| note(line)));
+    vec![(
+        "What needs me? · Enter: what to do with it · Esc: 3 Agents".into(),
+        rows,
+    )]
 }
 
 /// The next row after `from` that opens something, `step` 1 down or `len - 1` up, wrapping.
@@ -1439,6 +1480,11 @@ impl Pages {
         if tab == 0 {
             return self.live_rows(run);
         }
+        if tab == 2
+            && let Some((needs, _)) = &self.needs
+        {
+            return needs_rows(needs);
+        }
         let default = mappings::Config::default();
         let config = self.view.as_ref().unwrap_or(&default);
         let one = |line: String, open: Option<usize>| {
@@ -1542,6 +1588,10 @@ impl Pages {
                         config.projects.len()
                     ),
                     Some(PROJECTS),
+                ));
+                rows.push(one(
+                    "What needs me? · who waits on you, then the rest".into(),
+                    Some(NEEDS_ME),
                 ));
                 rows.extend([
                     head("Lights"),
@@ -2247,6 +2297,12 @@ impl Pages {
                 TABS[tab].1.iter().map(|(name, _)| head(name)).collect(),
             )],
         }
+    }
+    /// The agent rows behind `Open::Agent` of "What needs me?"; None: it isn't shown.
+    pub fn needs_agents(&self, tab: usize) -> Option<Vec<AgentRow>> {
+        let (needs, _) = self.needs.as_ref().filter(|_| tab == 2 && !self.focus)?;
+        let rows = needs.groups.iter().flat_map(|(_, rows)| rows);
+        Some(rows.map(|(row, _)| row.clone()).collect())
     }
     /// v7.7 ticket 161: `z` Focus: only the agents that need input or a decision, longest
     /// wait first, then how many are doing what; Enter goes to one.

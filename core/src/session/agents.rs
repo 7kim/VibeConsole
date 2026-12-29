@@ -12,9 +12,10 @@ use crate::numbers::{self, Numbers};
 pub use crate::status::Said;
 use crate::status::{AgentState, OrcaSession, Report, Session, Source, newest};
 use crate::system::clock::local;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub struct Agents {
@@ -1496,19 +1497,57 @@ pub(crate) fn orca_place(
 
 /// The controller loop uses the latest result while Orca runs off-thread.
 pub fn orca_snapshot() -> Option<Vec<crate::status::OrcaSession>> {
-    static CACHE: OrcaCache<Vec<crate::status::OrcaSession>> = Mutex::new((None, OrcaKnown::NEW));
-    snapshot(&CACHE, orca_live)
+    let live = snapshot(&LIVE, || {
+        let ps = orca_json(&["worktree", "ps", "--json"])?;
+        Some((crate::status::orca_live_sessions(&ps)?, told(&ps)?))
+    });
+    live.map(|(live, _)| live)
+}
+/// Each with the whole reply it came from.
+static LIVE: OrcaCache<(Vec<crate::status::OrcaSession>, Arc<Value>)> =
+    Mutex::new((None, OrcaKnown::NEW));
+static BOTS: OrcaCache<(crate::bots::Bots, Arc<Value>)> = Mutex::new((None, OrcaKnown::NEW));
+fn told(ps: &str) -> Option<Arc<Value>> {
+    serde_json::from_str(ps).ok().map(Arc::new)
+}
+/// v9 ticket 188: what Orca last told the open session; kept in memory only.
+#[derive(Clone, Debug, Default)]
+pub struct OrcaTold {
+    /// Its list of conversations (`worktree ps`).
+    pub ps: Arc<Value>,
+    /// Whether that told which terminals are live.
+    pub live: bool,
+    pub bots: Option<crate::bots::Bots>,
+}
+/// What the last answers to [`orca_snapshot`] and [`orca_bots_snapshot`] were. Asks nothing.
+pub fn orca_told() -> OrcaTold {
+    fn last<T: Clone>(cache: &OrcaCache<T>) -> (Option<Instant>, Option<T>) {
+        let known = cache.lock().unwrap_or_else(|e| e.into_inner());
+        (known.0, known.1.live.clone())
+    }
+    let ((live_at, live), (bots_at, bots)) = (last(&LIVE), last(&BOTS));
+    let (live_ps, (bots, bots_ps)) = (live.map(|(_, ps)| ps), bots.unzip());
+    OrcaTold {
+        live: live_ps.is_some(),
+        // The one asked last: a question ends when no agent needs it any more.
+        ps: match bots_at > live_at {
+            true => bots_ps.or(live_ps),
+            false => live_ps.or(bots_ps),
+        }
+        .unwrap_or_default(),
+        bots,
+    }
 }
 /// v9 ticket 103: the same, of Orca's bots. Asked only while an agent is one.
 // ponytail: `worktree ps` runs a second time for them; share its text if that ever costs.
 pub fn orca_bots_snapshot() -> Option<crate::bots::Bots> {
-    static CACHE: OrcaCache<crate::bots::Bots> = Mutex::new((None, OrcaKnown::NEW));
-    snapshot(&CACHE, || {
+    let bots = snapshot(&BOTS, || {
         let list = orca_json(&["bot", "list", "--json"])?;
         // Half an answer is a missed one: one of those changes nothing.
         let ps = orca_json(&["worktree", "ps", "--json"])?;
-        crate::bots::read(&list, Some(&ps))
-    })
+        Some((crate::bots::read(&list, Some(&ps))?, told(&ps)?))
+    });
+    bots.map(|(bots, _)| bots)
 }
 type OrcaCache<T> = Mutex<(Option<Instant>, OrcaKnown<T>)>;
 /// A question this old has no answer any more: both calls of the longest, with their kills, end

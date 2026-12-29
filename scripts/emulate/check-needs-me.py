@@ -101,7 +101,7 @@ def main():
         (home / ".config/orca/linux-orca-cli-shim/orca").write_text("#!/bin/sh\nexit 1\n")
         time.sleep(1.1)
         silent = run("catch-up")
-        assert "Orca gave no usable answer" in silent and kept.read_text() == time_kept, silent
+        assert "No usable answer from Orca yet" in silent and kept.read_text() == time_kept, silent
         print("ok: with no answer from Orca it says so, and the next one tells of this time again")
 
 

@@ -27,6 +27,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `openwhispr-assistant`: Tell an agent: use OpenWhispr's Voice Assistant while held
 - `answer`: Answer the waiting agent: the Xbox controller answers the tmux, Orca, Rex or herdr agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only; pressed again it goes on to the next, and one on the app server, T3 Code or the older herdr is opened there
 - `open-vibeconsole`: Open VibeConsole: from the login service, the terminal session in a visible terminal
+- `what-needs-me`: What needs me?: VibeConsole's list of who waits on you, the oldest first, then the rest; from the login service, VibeConsole opens on it
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder
 - `t3:chat.new`: Bring T3 Code to the front and run one of its commands; closed, it is only opened
 - `herdr-focus:claude`: Focus a herdr agent

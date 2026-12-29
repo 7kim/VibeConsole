@@ -481,7 +481,9 @@ impl Pages {
                 outside.hooks_file(tool)
             });
         }
-        if tab == 2 {
+        if tab == 2 && self.needs.is_some() {
+            // v9 ticket 188: "What needs me?" doesn't show the check, which can wait on Orca.
+        } else if tab == 2 {
             let previous = self.orca_check.take();
             self.orca_check = Some(orca_folder_check(
                 previous,

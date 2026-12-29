@@ -186,7 +186,7 @@ pub fn action_family(mapping: &Mapping) -> usize {
         Action::System(_) => 17,
         Action::Browser { .. } | Action::Playwright(_) => 18,
         Action::HoldToTalk | Action::OpenWhisprAssistant | Action::TellAgent { .. } => 20,
-        Action::Answer | Action::Project(_) => 21,
+        Action::Answer | Action::WhatNeedsMe | Action::Project(_) => 21,
         Action::Password { .. } => 22,
         Action::NewChat { .. } | Action::CodexChat(_) => 23,
         action if action.audio() => 2,

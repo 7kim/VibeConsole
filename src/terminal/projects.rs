@@ -467,10 +467,10 @@ pub(super) fn agents_action(
     saved: Option<&Action>,
 ) -> Result<Option<Action>> {
     let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    if config.projects.is_empty() {
-        return Ok(Some(Action::Answer)); // v7.9 ticket 36: the only one without projects
+    let mut actions = vec![Action::Answer, Action::WhatNeedsMe]; // without projects too
+    if !config.projects.is_empty() {
+        actions.push(Action::Project(ProjectDo::NeedsMe));
     }
-    let mut actions = vec![Action::Answer, Action::Project(ProjectDo::NeedsMe)];
     for project in &config.projects {
         actions.push(Action::Project(ProjectDo::Start(project.name.clone())));
         actions.push(Action::Project(ProjectDo::Handoff(project.name.clone())));

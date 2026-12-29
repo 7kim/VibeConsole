@@ -782,7 +782,7 @@ pub(crate) fn open_terminal_running_unless(
     tail: &[&str],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let mut paths = catalog()?.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
+    let mut paths = listed()?.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
     paths.sort_by_key(|p| !p.ends_with("/org.gnome.Ptyxis.desktop"));
     let texts = paths
         .iter()
