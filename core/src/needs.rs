@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 type Is = fn(AgentState) -> bool;
 type Orca<'a> = &'a dyn Fn(&[&str]) -> Option<String>;
 /// How long T3 Code, Rex and herdr get to answer.
-const LIMIT: Duration = Duration::from_secs(8);
+pub(crate) const LIMIT: Duration = Duration::from_secs(8);
 /// The most of one reply that is printed.
 const REPLY: usize = 1200;
 
@@ -71,25 +71,7 @@ impl Needs {
     /// v9 ticket 188: the list as the open session knows it. Nothing is asked and no state
     /// changes: the agents are 3 Agents' own, `told` what Orca last said.
     pub fn known(agents: &mut Agents, lights: &Lights, config: &Config, told: OrcaTold) -> Self {
-        let has = |is: fn(&crate::mappings::HostFacts) -> bool| {
-            config.agents.iter().any(|a| is(a.host.backend()))
-        };
-        let seen = Seen {
-            asked: SystemTime::now(),
-            silent: has(|host| host.workspaces) && !told.live
-                || has(|host| host.bots) && told.bots.is_none(),
-            rows: agents.rows_at(Instant::now(), lights),
-            agents: std::mem::take(agents),
-            config: config.clone(),
-            bots: told.bots,
-            live: None,
-            ps: told.ps,
-            // The session asks the hosts itself; here herdr is only named.
-            late: (uses_herdr(config) && !status::herdr_told())
-                .then(String::new)
-                .into_iter()
-                .collect(),
-        };
+        let seen = Seen::known(agents, lights, config, told);
         let needs = seen.list();
         *agents = seen.agents;
         needs
@@ -110,6 +92,33 @@ struct Chat {
 }
 
 impl Seen {
+    /// Every agent as the open session knows it. `agents` is moved in: the caller puts it back.
+    pub(crate) fn known(
+        agents: &mut Agents,
+        lights: &Lights,
+        config: &Config,
+        told: OrcaTold,
+    ) -> Self {
+        let has = |is: fn(&crate::mappings::HostFacts) -> bool| {
+            config.agents.iter().any(|a| is(a.host.backend()))
+        };
+        Self {
+            asked: SystemTime::now(),
+            silent: has(|host| host.workspaces) && told.live.is_none()
+                || has(|host| host.bots) && told.bots.is_none(),
+            rows: agents.rows_at(Instant::now(), lights),
+            agents: std::mem::take(agents),
+            config: config.clone(),
+            bots: told.bots,
+            live: told.live,
+            ps: told.ps,
+            // The session asks the hosts itself; here herdr is only named.
+            late: (uses_herdr(config) && !status::herdr_told())
+                .then(String::new)
+                .into_iter()
+                .collect(),
+        }
+    }
     pub fn look(config: Config, orca: Orca, tmux: Tmux) -> Self {
         // Orca is asked once, and only while an agent or a folder light is its own.
         let asked = Cell::new(false);
@@ -555,14 +564,29 @@ fn said(lines: &[&str]) -> String {
 fn uses_herdr(config: &Config) -> bool {
     config.status_lights || config.agents.iter().any(|a| a.host.backend().named)
 }
-/// The agents whose host hasn't answered yet; asking is what makes it answer.
-fn unheard(config: &Config) -> Vec<String> {
-    let waits = |a: &&crate::mappings::Agent| match a.host.backend() {
-        host if host.server.is_some() => crate::t3::seen(&a.name).is_none(),
+/// Whether T3 Code, herdr or Rex has yet to answer about `agent`; asking is what makes it answer,
+/// and nothing waits for it.
+pub(crate) fn unanswered(agent: &crate::mappings::Agent) -> bool {
+    match agent.host.backend() {
+        host if host.server.is_some() => crate::t3::seen(&agent.name).is_none(),
         host if host.named => !status::herdr_heard(),
-        _ => crate::rex::is(a.host) && crate::rex::seen(&a.window).is_none(),
-    };
-    let mut names = (config.agents.iter().filter(waits))
+        _ => crate::rex::is(agent.host) && crate::rex::seen(&agent.window).is_none(),
+    }
+}
+/// Whether it was asked, and failed or gave no usable answer in time. As with [`unanswered`], T3
+/// Code may be asked again; nothing waits for it.
+pub(crate) fn refused(agent: &crate::mappings::Agent) -> bool {
+    match agent.host.backend() {
+        host if host.server.is_some() => {
+            matches!(crate::t3::seen(&agent.name), Some(crate::t3::Seen::Unknown))
+        }
+        host if host.named => crate::herdr::core() && crate::herdr::refused(),
+        _ => crate::rex::is(agent.host) && crate::rex::refused(),
+    }
+}
+/// The agents whose host hasn't answered yet.
+fn unheard(config: &Config) -> Vec<String> {
+    let mut names = (config.agents.iter().filter(|a| unanswered(a)))
         .map(|a| a.name.clone())
         .collect::<Vec<_>>();
     // Folder rows count herdr's agents too.

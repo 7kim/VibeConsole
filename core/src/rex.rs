@@ -672,6 +672,11 @@ pub fn seen(window: &str) -> Option<Seen> {
         },
     })
 }
+/// Whether it couldn't be asked when it was last tried.
+pub(crate) fn refused() -> bool {
+    let watch = lock();
+    (watch.as_ref()).is_some_and(|watch| matches!(watch.rows, Some(Err(()))))
+}
 pub(crate) struct Stream(Child);
 impl Drop for Stream {
     fn drop(&mut self) {

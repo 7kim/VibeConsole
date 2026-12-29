@@ -52,6 +52,8 @@ pub struct Agents {
     /// v7.7 ticket 161: per agent (or outside session), its state and since when; seconds
     /// busy (not idle) per 7½-minute slot, the last eight kept; in memory only.
     pub since: BTreeMap<String, (AgentState, Instant)>,
+    /// v9 ticket 192: since when an agent's app hasn't told of it; only those it hasn't.
+    pub silent: BTreeMap<String, Instant>,
     pub busy: BTreeMap<String, std::collections::VecDeque<(u64, u32)>>,
     pub tracked_at: Instant,
     pub started: Instant,
@@ -207,6 +209,7 @@ impl Default for Agents {
             turn_notes: Vec::new(),
             projects: BTreeMap::new(),
             since: BTreeMap::new(),
+            silent: BTreeMap::new(),
             busy: BTreeMap::new(),
             tracked_at: Instant::now(),
             started: Instant::now(),
@@ -1517,8 +1520,8 @@ fn told(ps: &str) -> Option<Arc<Value>> {
 pub struct OrcaTold {
     /// Its list of conversations (`worktree ps`).
     pub ps: Arc<Value>,
-    /// Whether that told which terminals are live.
-    pub live: bool,
+    /// The live terminals it told of; None: it gave no usable answer, or none yet.
+    pub live: Option<Vec<crate::status::OrcaSession>>,
     pub bots: Option<crate::bots::Bots>,
 }
 /// What the last answers to [`orca_snapshot`] and [`orca_bots_snapshot`] were. Asks nothing.
@@ -1528,9 +1531,9 @@ pub fn orca_told() -> OrcaTold {
         (known.0, known.1.live.clone())
     }
     let ((live_at, live), (bots_at, bots)) = (last(&LIVE), last(&BOTS));
-    let (live_ps, (bots, bots_ps)) = (live.map(|(_, ps)| ps), bots.unzip());
+    let ((live, live_ps), (bots, bots_ps)) = (live.unzip(), bots.unzip());
     OrcaTold {
-        live: live_ps.is_some(),
+        live,
         // The one asked last: a question ends when no agent needs it any more.
         ps: match bots_at > live_at {
             true => bots_ps.or(live_ps),

@@ -41,10 +41,7 @@ impl Terminal {
     }
     /// Only from what the session knows: no host is asked and no state changes.
     fn read_needs(&mut self) {
-        #[cfg(not(test))]
-        let told = vibeconsole_core::session::agents::orca_told();
-        #[cfg(test)]
-        let told = self.refresh.orca_told.clone();
+        let told = self.refresh.orca_told();
         let on = self.needs_places().into_iter().nth(self.menu).flatten();
         let Pages { view, needs, .. } = &mut self.pages;
         let config = view.get_or_insert_default();

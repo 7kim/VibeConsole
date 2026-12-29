@@ -3032,6 +3032,7 @@ impl Terminal {
         }
         self.read_config_view(config.clone());
         self.agents.read(&config, &self.lights);
+        vibeconsole_core::why::time_silence(&mut self.agents, &config, &self.refresh.orca_told());
         let app_server = (config.agents.iter()).filter(|a| a.host.backend().threads);
         if let Some(note) = app_server
             .clone()

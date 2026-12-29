@@ -161,6 +161,9 @@ impl Terminal {
             false => line("Close when finished", not_when(row.state)),
         };
         let mut title = format!("{name} · {}", self.agents.state_text(name, row.state));
+        if let Some(wrong) = self.what_is_wrong(name) {
+            title = format!("{title}\n{wrong}");
+        }
         if !own.is_empty() {
             title = format!("{title}\n{}", host.abilities());
         }
@@ -252,6 +255,25 @@ impl Terminal {
             own => return Ok(Some(own)),
         }
         Ok(None)
+    }
+    /// v9 ticket 192: the cause and fix `doctor --all` has for the agent. None: nothing to fix.
+    fn what_is_wrong(&mut self, agent: &str) -> Option<String> {
+        let config = mappings::read_config(&self.path).ok()?;
+        let told = self.refresh.orca_told();
+        // On a thread: a tmux that hangs must not hold up the pads.
+        let tmux = Arc::new(self.refresh.tmux_status());
+        let mut tmux = move |args: &[&str]| {
+            let (sent, answer) = std::sync::mpsc::channel();
+            let (tmux, args) = (tmux.clone(), strings(args));
+            std::thread::spawn(move || {
+                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                sent.send(tmux(&args).map_err(|e| e.to_string()))
+            });
+            let answer = answer.recv_timeout(Duration::from_secs(1));
+            Ok(answer.map_err(|_| "tmux: no answer")??)
+        };
+        let (agents, lights) = (&mut self.agents, &self.lights);
+        vibeconsole_core::why::now(agents, lights, &config, told, agent, &mut tmux)
     }
     /// One VibeConsole didn't start: only gone to, and only where that is sure to show it.
     fn other_agent(&mut self, row: &AgentRow) -> Result<()> {

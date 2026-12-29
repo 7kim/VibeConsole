@@ -1,13 +1,17 @@
 //! v9 ticket 106: why an agent is missing or looks wrong: `vibeconsole doctor --all`'s line for each
-//! agent, with what Orca reports for it and the one cause. The states are 3 Agents' own
-//! ([`Seen`]). It only reads, and a cause it can't prove is called unknown.
+//! agent, with what Orca reports for it and the one cause, which its menu in the session says too
+//! (v9 ticket 192). The states are 3 Agents' own ([`Seen`]). It only reads, and a cause it can't
+//! prove is called unknown.
 
-use crate::Result;
 use crate::actions::Tmux;
 use crate::mappings::{Agent, Config};
-use crate::needs::Seen;
-use crate::session::agents::{AgentRow, OrcaPlace, orca_json, program_of};
+use crate::needs::{LIMIT, Seen, refused, unanswered};
+use crate::session::agents::{
+    AgentRow, Agents, OrcaPlace, OrcaTold, orca_json, orca_place, program_of,
+};
+use crate::session::lights::Lights;
 use crate::status::{self, AgentState, OrcaSession, TOOLS, Tool};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
@@ -75,11 +79,17 @@ impl Cause {
             Self::NotRunning => {
                 "send it a prompt; that starts it (an Orca agent needs its folder set; start one in the older herdr yourself)"
             }
-            Self::OtherFolder => "start it in its own folder, or change its folder in 3 Agents",
-            Self::Several => "set or narrow its folder, or choose its session, in 3 Agents",
-            Self::Ended => "choose another session in 3 Agents",
+            Self::OtherFolder => {
+                "start it in its own folder, or change its folder with Edit in 3 Agents"
+            }
+            Self::Several => {
+                "set or narrow its folder with Edit, or pick its session with Choose session, in 3 Agents"
+            }
+            Self::Ended => "pick another session with Choose session in 3 Agents",
             Self::Paused => "resume the bot in Orca",
-            Self::Deleted => "choose another bot in 3 Agents, or remove the agent there",
+            Self::Deleted => {
+                "pick another bot with Edit, or take the agent out with Remove, in 3 Agents"
+            }
             Self::Hooks => {
                 "install them in 3 Agents › Reporting, on its program's row, then restart the agent"
             }
@@ -89,36 +99,111 @@ impl Cause {
             Self::OldReport => "send it a prompt; its next report counts again",
             Self::NoAnswer => "open that app, then run `vibeconsole doctor --all` again",
             Self::NotInstalled => "install it; 8 System › What works here names what is missing",
-            Self::Folder => "set its folder in 3 Agents",
+            Self::Folder => "set its folder with Edit in 3 Agents",
             Self::Unlisted => "say \"add yourself to VibeConsole\" in it, or add it in 3 Agents",
             Self::Unknown => "look at the agent where it runs",
         }
     }
 }
+type There<'a> = Box<dyn FnMut(&Agent) -> Option<bool> + 'a>;
 /// The facts of this computer that [`Seen`] has not.
 pub struct Here<'a> {
     pub installed: &'a dyn Fn(&str) -> bool,
     /// [`Tool::hooks_status`].
     pub hooks: &'a dyn Fn(Tool) -> String,
     /// [`there`].
-    pub there: &'a mut dyn FnMut(&Agent) -> Option<bool>,
+    there: There<'a>,
+}
+impl<'a> Here<'a> {
+    fn of_this_computer(tmux: Tmux<'a>) -> Self {
+        Self {
+            installed: &|name| match name {
+                // GNOME's screen reader has Orca IDE's name. A test finds no program of the user's.
+                "orca" if !cfg!(any(test, feature = "fakes")) => {
+                    crate::actions::orca_program().is_ok()
+                }
+                name => crate::installed(name).is_some(),
+            },
+            hooks: &|tool| match tool.program {
+                // Nor reads the user's hooks.
+                "codex" if cfg!(any(test, feature = "fakes")) => "a status hooks: missing".into(),
+                _ if cfg!(any(test, feature = "fakes")) => "a status hooks: installed".into(),
+                _ => tool.hooks_status(),
+            },
+            there: Box::new(move |agent| there(agent, tmux)),
+        }
+    }
 }
 type Why = (Cause, String);
+/// The cause and its fix, in one line.
+fn cause_and_fix((cause, detail): Why) -> String {
+    let detail = match detail.is_empty() {
+        true => detail,
+        false => format!(": {detail}"),
+    };
+    let fix = match cause.fix() {
+        "" => String::new(),
+        fix => format!(" · fix: {fix}"),
+    };
+    format!("{}{detail}{fix}", cause.words())
+}
+/// v9 ticket 192: since when each agent's app hasn't told of it, for [`now`]; after each refresh.
+pub fn time_silence(agents: &mut Agents, config: &Config, orca: &OrcaTold) {
+    let silent = |agent: &&Agent| match agent.host.backend() {
+        host if host.workspaces => orca.live.is_none(),
+        host if host.bots => orca.bots.is_none(),
+        _ => unanswered(agent),
+    };
+    let before = std::mem::take(&mut agents.silent);
+    agents.silent = (config.agents.iter().filter(silent))
+        .map(|agent| {
+            let since = before.get(&agent.name).copied();
+            (agent.name.clone(), since.unwrap_or_else(Instant::now))
+        })
+        .collect();
+}
+/// v9 ticket 192: what is wrong with agent `name` and its fix, for its menu's title, as the open
+/// session knows it: only `tmux` and the hooks' files are asked, no other app is waited for.
+/// None: nothing to fix.
+pub fn now(
+    agents: &mut Agents,
+    lights: &Lights,
+    config: &Config,
+    orca: OrcaTold,
+    name: &str,
+    tmux: Tmux,
+) -> Option<String> {
+    let agent = config.agents.iter().find(|a| a.name == name)?;
+    let mut seen = Seen::known(agents, lights, config, orca);
+    if unanswered(agent) {
+        seen.late.push(name.into());
+    }
+    let row = (seen.rows.iter()).find(|r| r.host.is_some() && r.name == name);
+    let row = row.cloned().unwrap_or_else(|| AgentRow::unknown(agent));
+    let why = seen.cause(agent, &row, &mut Here::of_this_computer(tmux));
+    let yet = match why.0 {
+        Cause::Fine | Cause::OwnWord | Cause::NotInstalled | Cause::Folder => false,
+        Cause::NoAnswer if refused(agent) => false,
+        Cause::NoAnswer => {
+            let since = seen.agents.silent.get(name);
+            since.is_none_or(|at| at.elapsed() < LIMIT)
+        }
+        _ => seen.behind(agent),
+    };
+    *agents = seen.agents;
+    if yet {
+        let app = agent.host.backend().text;
+        return Some(format!(
+            "not known yet: waiting for {app}; look again in a moment"
+        ));
+    }
+    (!why.0.fix().is_empty()).then(|| cause_and_fix(why))
+}
 
 impl Seen {
     /// One line for each agent, in 3 Agents' saved order, then what Orca has beside them.
     pub fn why(&self, mut here: Here) -> Vec<String> {
-        let line = |who: String, (cause, detail): Why| {
-            let detail = match detail.is_empty() {
-                true => detail,
-                false => format!(": {detail}"),
-            };
-            let fix = match cause.fix() {
-                "" => String::new(),
-                fix => format!(" · fix: {fix}"),
-            };
-            format!("{who} · {}{detail}{fix}", cause.words())
-        };
+        let line = |who: String, why| format!("{who} · {}", cause_and_fix(why));
         let mut lines = Vec::new();
         for agent in &self.config.agents {
             let Some(row) = (self.rows.iter()).find(|r| r.host.is_some() && r.name == agent.name)
@@ -136,6 +221,27 @@ impl Seen {
         let beside = self.unlisted().into_iter();
         lines.extend(beside.map(|what| line(what, (Cause::Unlisted, String::new()))));
         lines
+    }
+    /// The session's states are older than `agent`'s settings, or than what Orca said since.
+    // ponytail: what herdr, Rex or T3 Code said since isn't compared; the next refresh, within
+    // seconds, has it.
+    fn behind(&self, agent: &Agent) -> bool {
+        let host = agent.host.backend();
+        if host.bots {
+            let id = agent.session.as_deref().unwrap_or_default();
+            let said = self.bots.as_ref().map(|bots| bots.report(id));
+            let said = said.map(|said| said.map_or(AgentState::Gone, |report| report.state));
+            return (self.agents.bots.get(&agent.name)).map(|(_, report)| report.state) != said;
+        }
+        if host.workspaces {
+            let kind = |place: &OrcaPlace| std::mem::discriminant(place);
+            let place = orca_place(&self.config, agent, self.live.as_deref(), &[]);
+            return self.agents.orca_places.get(&agent.name).map(kind) != Some(kind(&place));
+        }
+        let mut states = self.agents.states.iter().zip(&self.agents.places);
+        !states.any(|((name, window, _), (host, _))| {
+            (name, window, host) == (&agent.name, &agent.window, &agent.host)
+        })
     }
     fn orca_says(&self, agent: &Agent) -> Option<String> {
         let host = agent.host.backend();
@@ -175,7 +281,7 @@ impl Seen {
         if !host.programs.iter().any(|name| (here.installed)(name)) {
             return (Cause::NotInstalled, host.programs.join(" or "));
         }
-        if self.late.contains(&agent.name) {
+        if self.late.contains(&agent.name) || refused(agent) {
             return (Cause::NoAnswer, host.text.into());
         }
         if host.bots {
@@ -329,8 +435,8 @@ impl Seen {
         found
     }
 }
-/// Whether the agent's own window, terminal or thread is open, by the app it lives in, which
-/// [`Seen::look`] has asked. None: it doesn't say.
+/// Whether the agent's own window, terminal or thread is open: tmux is asked now, any other app
+/// was before ([`Seen::look`], the session's refresh). None: it doesn't say.
 fn there(agent: &Agent, tmux: Tmux) -> Option<bool> {
     let host = agent.host.backend();
     let seen = match agent.host {
@@ -357,17 +463,16 @@ fn there(agent: &Agent, tmux: Tmux) -> Option<bool> {
 }
 /// `doctor --all`'s lines.
 pub fn lines(config: Config) -> Vec<String> {
-    let mut tmux = crate::actions::tmux_status as fn(&[&str]) -> Result<(bool, String)>;
-    let seen = Seen::look(config, &orca_json, &mut tmux);
-    seen.why(Here {
-        installed: &|name| match name {
-            // GNOME's screen reader has Orca IDE's name.
-            "orca" => crate::actions::orca_program().is_ok(),
-            name => crate::installed(name).is_some(),
-        },
-        hooks: &Tool::hooks_status,
-        there: &mut |agent| there(agent, &mut tmux),
-    })
+    lines_by(config, &orca_json, &mut crate::actions::tmux_status)
+}
+/// [`lines`], asking through `orca` and `tmux`.
+pub fn lines_by(
+    config: Config,
+    orca: &dyn Fn(&[&str]) -> Option<String>,
+    tmux: Tmux,
+) -> Vec<String> {
+    let seen = Seen::look(config, orca, &mut *tmux);
+    seen.why(Here::of_this_computer(tmux))
 }
 
 #[cfg(test)]
@@ -430,10 +535,10 @@ mod tests {
         seen.why(Here {
             installed: &|name| name != "t3",
             hooks: &|tool| format!("{} status hooks: {hooks}", tool.name),
-            there: &mut |agent| match agent.host {
+            there: Box::new(|agent| match agent.host {
                 Host::Tmux => there(agent, &mut tmux),
                 _ => open.map(|open| open.contains(&agent.name.as_str())),
-            },
+            }),
         })
     }
     /// The one line of `lines` that has `who`, which must name `cause`, its fix and no other cause.

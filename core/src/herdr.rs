@@ -734,6 +734,11 @@ fn watched<T>(look: impl FnOnce(&std::result::Result<Rows, ()>) -> T) -> Option<
 pub fn seen(window: &str) -> Option<Seen> {
     watched(|rows| rows.as_ref().map_or(Seen::Unknown, |r| r.seen(window)))
 }
+/// Whether it couldn't be asked when it was last tried.
+pub(crate) fn refused() -> bool {
+    let watch = lock();
+    (watch.as_ref()).is_some_and(|watch| matches!(watch.rows, Some(Err(()))))
+}
 pub(crate) fn theirs() -> Vec<Theirs> {
     watched(|rows| rows.as_ref().map_or(Vec::new(), Rows::theirs)).unwrap_or_default()
 }

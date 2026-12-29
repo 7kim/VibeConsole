@@ -621,9 +621,18 @@ fn the_pop_up_switch_is_saved_and_says_what_it_does() {
 /// v9 ticket 173: Enter on the first agent row of 3 Agents, then `steps`; what it opens, if
 /// anything, runs as the session runs it. The screens.
 fn on_agents(ui: &mut Terminal, steps: Vec<Step>) -> String {
+    on_agent(ui, 0, None, steps)
+}
+/// The same on agent `index`, in a window of `size`.
+fn on_agent(
+    ui: &mut Terminal,
+    index: usize,
+    size: Option<(usize, usize)>,
+    steps: Vec<Step>,
+) -> String {
     ui.tab = 2;
     ui.read_view(None);
-    let agent = Open::Command(AGENT);
+    let agent = Open::Command(AGENT + index);
     ui.menu = (ui.tab_panes(2, 80, usize::MAX).into_iter())
         .flat_map(|(_, entries)| entries)
         .position(|(_, open)| open == Some(agent))
@@ -634,6 +643,7 @@ fn on_agents(ui: &mut Terminal, steps: Vec<Step>) -> String {
             .chain(steps)
             .chain([Step::Key(Escape)])
             .collect(),
+        size,
         ..Default::default()
     });
     let path = ui.path.clone();
@@ -922,5 +932,272 @@ fn a_menu_in_3_agents_acts_on_what_is_there_now() {
         "{screens}"
     );
     assert!(!screens.contains("Agent name"), "{screens}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Saves the settings with agent `name` changed.
+fn config_with(path: &Path, name: &str, change: impl FnOnce(&mut mappings::Agent)) {
+    let mut config = mappings::load_config(path).unwrap();
+    change(config.agents.iter_mut().find(|a| a.name == name).unwrap());
+    mappings::save_config(path, &config).unwrap();
+}
+
+/// v9 ticket 192: an agent's menu says what is wrong with it, in `doctor --all`'s own words.
+#[test]
+fn the_menu_tells_the_cause_and_fix_that_doctor_tells() {
+    use serde_json::json;
+    use vibeconsole_core::session::agents::OrcaTold;
+    let there = vibeconsole_core::FakeInstalled::set(&["tmux", "orca", "codex", "rex"]);
+    let (dir, mut ui, ran) = agents("wrong", &[], Ok("ok"));
+    let mut orca: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/orca-bots.json")).unwrap();
+    let pane = |kind: &str, id: &str, state: &str| {
+        json!({"agentType": kind, "orcaSessionId": id, "paneKey": format!("t:{id}"),
+               "state": state, "hasLivePty": true})
+    };
+    orca["ps"]["result"]["worktrees"][0]["agents"] = json!([
+        pane("claude", "one", "working"),
+        pane("omp", "two", "working"),
+        pane("opencode", "three", "working"),
+        pane("opencode", "four", "working"),
+        pane("pi", "five", "dreaming"),
+        pane("codex", "six", "dreaming"),
+    ]);
+    let (list, ps) = (orca["list"].to_string(), orca["ps"].to_string());
+
+    // What is there, then the cause it has; None: nothing to fix.
+    type Case = (&'static str, &'static str, Lives, Option<&'static str>);
+    const CASES: [Case; 18] = [
+        ("wr-fine", "claude", Lives::Orca, None),
+        ("wr-off", "gemini", Lives::Orca, Some("not running")),
+        (
+            "wr-away",
+            "omp",
+            Lives::Orca,
+            Some("runs only in another folder"),
+        ),
+        (
+            "wr-many",
+            "opencode",
+            Lives::Orca,
+            Some("several sessions match"),
+        ),
+        (
+            "wr-ended",
+            "claude",
+            Lives::Orca,
+            Some("its chosen session ended"),
+        ),
+        (
+            "wr-lost",
+            "claude",
+            Lives::Orca,
+            Some("its folder can't be used"),
+        ),
+        ("wr-mute", "pi", Lives::Orca, Some("no report yet")),
+        ("wr-quiet", "claude", Lives::OrcaBot, None),
+        (
+            "wr-night",
+            "claude",
+            Lives::OrcaBot,
+            Some("the bot is paused"),
+        ),
+        (
+            "wr-gone",
+            "claude",
+            Lives::OrcaBot,
+            Some("the bot is deleted"),
+        ),
+        ("wr-done", "claude", Lives::Tmux, None),
+        ("wr-shut", "claude", Lives::Tmux, Some("not running")),
+        (
+            "wr-old",
+            "claude",
+            Lives::Tmux,
+            Some("its last report is old"),
+        ),
+        ("wr-own", "my-agent", Lives::Tmux, Some("cause unknown")),
+        ("wr-turns", "codex", Lives::AppServer, Some("not running")),
+        ("wr-t3", "t3", Lives::T3, Some("its app isn't installed")),
+        (
+            "wr-rex",
+            "claude",
+            Lives::Rex,
+            Some("its app gave no answer"),
+        ),
+        ("wr-hooks", "codex", Lives::Orca, Some("hooks missing")),
+    ];
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    let site = vibeconsole_core::projects::Project::new("site", dir.to_str().unwrap());
+    config.projects = vec![site];
+    config.agent_dir = None;
+    config.agents = (CASES.iter())
+        .map(|(name, launch, host, _)| {
+            let mut agent = mappings::Agent::new(name, launch, name).unwrap();
+            agent.host = *host;
+            agent.project = match *name {
+                "wr-away" | "wr-turns" | "wr-t3" => Some("site".into()),
+                "wr-lost" => Some("lost".into()),
+                _ => None,
+            };
+            agent.session = match *name {
+                "wr-fine" => Some("one".into()),
+                "wr-ended" => Some("closed".into()),
+                "wr-quiet" => Some("b-idle".into()),
+                "wr-night" => Some("b-paused".into()),
+                "wr-gone" => Some("b-deleted".into()),
+                _ => None,
+            };
+            agent
+        })
+        .collect();
+    mappings::save_config(&ui.path, &config).unwrap();
+    crate::status::write("wr-done", Finished).unwrap();
+    crate::status::write("wr-old", Thinking).unwrap();
+    super::agent_state::aged("agent-wr-old", 300);
+
+    // `wr-old`'s window doesn't tell whether its program still runs, and `wr-shut` has none.
+    fn tmux(args: &[String]) -> std::result::Result<String, String> {
+        match args {
+            [_, what, ..] if what == "list-panes" && args.iter().any(|a| a == "@3") => {
+                Err("no answer".into())
+            }
+            [_, what, ..] if what == "list-panes" => Ok("0".into()),
+            [tmux, ..] if tmux == "tmux" => Ok("@1\twr-done\n@2\twr-own\n@3\twr-old\n".into()),
+            _ => Err("not asked here".into()),
+        }
+    }
+    let doctor = |config: &mappings::Config, silent: bool| {
+        let orca = |args: &[&str]| {
+            let reply = if args[0] == "bot" { &list } else { &ps };
+            (!silent).then(|| reply.clone())
+        };
+        let mut tmux = |args: &[&str]| Ok((true, tmux(&strings(&[&["tmux"][..], args].concat()))?));
+        vibeconsole_core::why::lines_by(config.clone(), &orca, &mut tmux)
+    };
+    // The session's states, as a refresh reads them.
+    let read = |ui: &mut Terminal, told: &OrcaTold| {
+        ui.agents.hear_bots(&config, || told.bots.clone());
+        let hosted = (ui.agents).hear(&config, || told.live.clone(), &mut ui.lights);
+        ui.agents.read(&config, &ui.lights);
+        let confirmed = |name: &str| (name == "wr-old").then_some(false);
+        ui.agents.settle(&hosted, &ui.lights, confirmed);
+        vibeconsole_core::why::time_silence(&mut ui.agents, &config, told);
+    };
+    // Wide enough for a title's line.
+    let menu =
+        |ui: &mut Terminal, index: usize| on_agent(ui, index, Some((300, 60)), keys(&[Escape]));
+    ui.refresh.desktop = Some(Arc::new(tmux));
+    ui.refresh_agent_states();
+    let told = OrcaTold {
+        ps: Default::default(),
+        live: crate::status::orca_live_sessions(&ps),
+        bots: vibeconsole_core::bots::read(&list, Some(&ps)),
+    };
+    assert!(told.live.is_some() && told.bots.is_some());
+    ui.refresh.orca_told = told.clone();
+
+    // Orca has just answered, and the states are still those from before.
+    read(&mut ui, &OrcaTold::default());
+    for at in [1, 8] {
+        let shown = menu(&mut ui, at);
+        assert!(shown.contains("not known yet: waiting for orca"), "{shown}");
+    }
+
+    read(&mut ui, &told);
+    let states = ui.agents.states.clone();
+    let state = crate::status::state_dir().unwrap();
+    let files = || {
+        let mut found = vec![state.join("agent-wr-done"), state.join("agent-wr-old")];
+        let mut folders = vec![dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    &mut folders
+                } else {
+                    &mut found
+                }
+                .push(path);
+            }
+        }
+        let read = |path: PathBuf| (std::fs::read(&path).unwrap(), path);
+        found.into_iter().map(read).collect::<BTreeMap<_, _>>()
+    };
+    let before = files();
+    let lines = doctor(&config, false);
+    for (at, (name, .., cause)) in CASES.iter().enumerate() {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("Agent {name} ")));
+        let line = line.unwrap();
+        let shown = menu(&mut ui, at);
+        let Some(cause) = cause else {
+            assert!(!line.contains(" · fix: "), "{line}");
+            assert!(
+                !shown.contains("fix: ") && !shown.contains("not known"),
+                "{shown}"
+            );
+            continue;
+        };
+        let (head, fix) = line.rsplit_once(" · fix: ").unwrap();
+        let said = format!("{} · fix: {fix}", head.rsplit_once(" · ").unwrap().1);
+        assert!(said.starts_with(cause), "{line}");
+        assert!(shown.contains(&said), "{said}\n{shown}");
+        for row in ["Edit", "Remove", "Choose session"] {
+            if fix.contains(&format!("with {row}")) {
+                assert!(shown.replace(&said, "").contains(row), "{row}: {shown}");
+            }
+        }
+    }
+    assert_eq!(ui.agents.states, states, "looking changes no state");
+    assert_eq!(files(), before, "and writes nothing");
+    no_job(&ran);
+
+    // Settings changed since the states were read: what was wrong before isn't said any more.
+    config_with(&ui.path, "wr-ended", |agent| {
+        agent.session = Some("one".into())
+    });
+    let shown = menu(&mut ui, 4);
+    assert!(shown.contains("not known yet"), "{shown}");
+    config_with(&ui.path, "wr-ended", |agent| {
+        agent.session = Some("closed".into())
+    });
+
+    // Orca silent: first it isn't known yet, then it is what doctor says.
+    ui.refresh.orca_told = OrcaTold::default();
+    read(&mut ui, &OrcaTold::default());
+    let lines = doctor(&config, true);
+    for at in [1, 8] {
+        let shown = menu(&mut ui, at);
+        assert!(shown.contains("not known yet: waiting for orca"), "{shown}");
+        let long_ago = Instant::now() - Duration::from_secs(9);
+        (ui.agents.silent).insert(CASES[at].0.into(), long_ago);
+        let shown = menu(&mut ui, at);
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("Agent {} ", CASES[at].0)));
+        let said = "its app gave no answer: Orca · fix: open that app, then run";
+        assert!(
+            line.unwrap().contains(said) && shown.contains(said),
+            "{shown}"
+        );
+    }
+
+    // It answers again: the states read before say nothing of it yet.
+    ui.refresh.orca_told = told;
+    for at in [6, 9] {
+        let shown = menu(&mut ui, at);
+        assert!(shown.contains("not known yet: waiting for orca"), "{shown}");
+    }
+
+    // 1 Live's menu says it too, without 3 Agents' own rows: the words name that page.
+    config.agents.retain(|agent| agent.name == "wr-t3");
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.refresh_agent_states();
+    let shown = on_live(&mut ui, keys(&[Escape]));
+    let said = "its app isn't installed: t3 · fix: install it";
+    assert!(shown.contains(said) && !shown.contains("Edit"), "{shown}");
+    drop(there);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -230,6 +230,29 @@ impl Refresh {
             crate::gamepad::run_program()(argv).map_err(|e| e.to_string())
         }
     }
+    /// [`crate::actions::tmux_status`]; in a test the made-up desktop's.
+    pub(super) fn tmux_status(
+        &self,
+    ) -> impl Fn(&[&str]) -> Result<(bool, String)> + Send + 'static {
+        #[cfg(test)]
+        let desktop = self.desktop.clone();
+        move |args| {
+            #[cfg(test)]
+            return match &desktop {
+                Some(desktop) => Ok((true, desktop(&strings(&[&["tmux"][..], args].concat()))?)),
+                None => Err("tmux: not asked in tests".into()),
+            };
+            #[cfg(not(test))]
+            crate::actions::tmux_status(args)
+        }
+    }
+    /// What Orca last said to this session. Asks nothing.
+    pub(super) fn orca_told(&self) -> vibeconsole_core::session::agents::OrcaTold {
+        #[cfg(test)]
+        return self.orca_told.clone();
+        #[cfg(not(test))]
+        vibeconsole_core::session::agents::orca_told()
+    }
     fn gdbus(&self) -> Gdbus {
         #[cfg(test)]
         if let Some(desktop) = &self.desktop {
@@ -328,17 +351,11 @@ impl Terminal {
             return;
         }
         #[cfg(test)]
-        let Some(desktop) = self.refresh.desktop.clone() else {
+        if self.refresh.desktop.is_none() {
             return;
-        };
-        self.refresh.agents.ask(now, move || {
-            #[cfg(test)]
-            let tmux =
-                |args: &[&str]| Ok((true, desktop(&strings(&[&["tmux"][..], args].concat()))?));
-            #[cfg(not(test))]
-            let tmux = crate::actions::tmux_status;
-            Ok(to_clear(agents, tmux))
-        });
+        }
+        let tmux = self.refresh.tmux_status();
+        (self.refresh.agents).ask(now, move || Ok(to_clear(agents, tmux)));
     }
     /// `follow_answer` then makes the change a transition.
     fn tmux_heard(&mut self, clients: Answer<String>) {

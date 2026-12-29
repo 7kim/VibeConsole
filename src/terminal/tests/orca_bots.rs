@@ -562,7 +562,7 @@ fn the_list_of_what_needs_you_agrees_with_the_agents_page_in_every_state() {
     ui.read_view(None);
     ui.refresh.orca_told = OrcaTold {
         ps: std::sync::Arc::new(ps.clone()),
-        live: true,
+        live: vibeconsole_core::status::orca_live_sessions(&ps.to_string()),
         bots: vibeconsole_core::bots::read(&list.to_string(), Some(&ps.to_string())),
     };
     let before = ui.agents.states.clone();
