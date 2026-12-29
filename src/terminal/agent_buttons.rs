@@ -175,6 +175,9 @@ impl Terminal {
         let settle = match row.state {
             state if state.asks() => Some("it is waiting for your answer in T3 Code"),
             AgentState::Thinking => Some("it is working; settle it once its turn is over"),
+            _ if vibeconsole_core::t3::saved_thread(name).is_none() => {
+                Some(vibeconsole_core::t3::NO_THREAD)
+            }
             _ => None,
         };
         let settles =
@@ -241,6 +244,7 @@ impl Terminal {
                             None,
                         )
                         .map_err(|e| format!("settle {name}'s thread: {e}"))?;
+                    self.agents.settling.insert(name.clone());
                     self.notice = format!("Settling {name}'s thread.");
                 }
             },
@@ -380,6 +384,15 @@ impl Terminal {
             self.agents.closing.remove(agent);
         }
         false
+    }
+    /// A pause cancelled the settles not answered yet. A focus change doesn't (`addressed`).
+    pub(super) fn settles_dropped(&mut self) {
+        let settling = std::mem::take(&mut self.agents.settling);
+        if !settling.is_empty() {
+            let names = settling.into_iter().collect::<Vec<_>>().join(", ");
+            self.error =
+                format!("Settling {names}'s thread was interrupted; it may still have run.");
+        }
     }
     /// Queued closes were dropped: the "when finished" ones are tried again, the others said.
     pub(super) fn closes_dropped(&mut self) {

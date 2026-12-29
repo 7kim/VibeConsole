@@ -470,10 +470,12 @@ fn a_finished_t3_thread_is_settled_from_its_menu() {
         vibeconsole_core::t3::saved_thread(agent).as_deref(),
         Some(id.as_str())
     );
+    let screens = on_live(&mut ui, keys(&[Escape]));
+    assert!(screens.contains("IDLE"), "{screens}");
     vibeconsole_core::t3::forget(agent).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 
-    // Its turn is over, but it has no thread yet: the worker says so, and nothing is settled.
+    // Its turn is over, but it has no thread yet: unavailable, and no job.
     let agent = "bt-settle-none";
     vibeconsole_core::t3::forget(agent).unwrap();
     let (dir, mut ui, ran) = settling("buttons-settle-none", agent, |_| {
@@ -482,18 +484,10 @@ fn a_finished_t3_thread_is_settled_from_its_menu() {
     ui.agents.states[0].2 = Idle;
     on_live(&mut ui, pick_row(4));
     assert_eq!(
-        ran.recv_timeout(SOON).unwrap(),
-        Action::SettleAgent {
-            agent: agent.into()
-        }
-    );
-    settle_answered(&mut ui);
-    assert!(
-        ui.error.contains("no T3 Code thread yet"),
-        "notice={} error={}",
         ui.notice,
-        ui.error
+        "bt-settle-none: Settle its thread is unavailable: no T3 Code thread yet; its first prompt starts one"
     );
+    no_job(&ran);
     std::fs::remove_dir_all(dir).unwrap();
 
     // `t3` fails on the first show: the worker's error, and the thread is left unsettled.
@@ -552,6 +546,55 @@ fn a_finished_t3_thread_is_settled_from_its_menu() {
     assert!(ui.error.is_empty(), "{}", ui.error);
     vibeconsole_core::t3::forget(agent).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Going to T3 Code to watch doesn't cancel a settle, as it doesn't a prompt to an agent. A pause
+/// does, and says it may still have run.
+#[test]
+fn a_settle_outlives_a_focus_change_and_a_pause_says_it_was_cut_short() {
+    for pause in [false, true] {
+        let agent = "bt-settle-focus";
+        let (dir, mut ui) = with_agents("buttons-settle-focus", &[(agent, Lives::T3)]);
+        let folder = dir.to_str().unwrap();
+        vibeconsole_core::t3::forget(agent).unwrap();
+        vibeconsole_core::t3::prompt(agent, folder, "t3", "first", &mut |_| {
+            Ok(t3_recorded("start"))
+        })
+        .unwrap();
+        vibeconsole_core::t3::answered(agent, Some(vibeconsole_core::t3::Seen::Unknown));
+        let (began, begins) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        ui.actions = crate::actions::Dispatcher::with(move |_, _, _| {
+            began.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(SOON)?;
+            Ok("Settled it.".into())
+        });
+        ui.refresh_agent_states();
+        ui.agents.states[0].2 = Finished;
+        on_live(&mut ui, pick_row(4));
+        begins.recv_timeout(SOON).unwrap();
+        match pause {
+            true => ui.pause(PauseCause::PauseCommand).unwrap(),
+            false => ui.actions.cancel_for_focus(),
+        }
+        if pause {
+            assert!(
+                (ui.error).contains(
+                    "Settling bt-settle-focus's thread was interrupted; it may still have run."
+                ),
+                "{}",
+                ui.error
+            );
+        }
+        go.send(()).unwrap();
+        if !pause {
+            settle_answered(&mut ui);
+            assert_eq!(ui.notice, "Settled it.");
+        }
+        vibeconsole_core::t3::forget(agent).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

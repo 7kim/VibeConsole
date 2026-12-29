@@ -89,6 +89,8 @@ pub struct Agents {
     pub closing: BTreeMap<String, Closing>,
     /// Being closed now, not yet answered.
     pub closing_now: BTreeSet<String>,
+    /// v9 ticket 183: T3 Code agents whose thread is being settled, not yet answered.
+    pub settling: BTreeSet<String>,
 }
 /// What a folder row's agents, none started by VibeConsole, are called when herdr tells
 /// (`claude · herdr`), and what shows the one when there is only one.
@@ -223,6 +225,7 @@ impl Default for Agents {
             t3_sessions: BTreeMap::new(),
             closing: BTreeMap::new(),
             closing_now: BTreeSet::new(),
+            settling: BTreeSet::new(),
         }
     }
 }

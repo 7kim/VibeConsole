@@ -3475,6 +3475,7 @@ impl Terminal {
     fn cancel_actions(&mut self) {
         self.actions.cancel();
         self.actions_cancelled();
+        self.settles_dropped();
     }
     fn actions_cancelled(&mut self) {
         // v7.9 ticket 327: a cancelled knob line counts as sent until its job says it didn't
@@ -7451,7 +7452,8 @@ impl Terminal {
                 continue;
             }
             // v9 ticket 183: the worker cached T3's answer; the row says idle (or unknown) now.
-            if matches!(&action, crate::actions::Action::SettleAgent { .. }) {
+            if let crate::actions::Action::SettleAgent { agent } = &action {
+                self.agents.settling.remove(agent);
                 self.refresh_agent_states();
             }
             if own && self.answer_shown(&action, ok, &notice) {

@@ -465,6 +465,7 @@ impl Terminal {
             // v7.9 ticket 320: only the running one still answers (a late success counts).
             self.unsend_knob_lines();
             self.closes_dropped();
+            self.settles_dropped();
         }
         self.let_go(cancel)
     }

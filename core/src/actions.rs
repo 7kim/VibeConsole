@@ -4929,7 +4929,8 @@ fn addressed(action: &Action) -> bool {
             target: Target::Agent(_),
             ..
         }
-        | Action::DictatedPrompt { .. } => true,
+        | Action::DictatedPrompt { .. }
+        | Action::SettleAgent { .. } => true, // v9 ticket 183: T3's own command, not its window
         Action::Sequence(steps) => steps.iter().all(|step| match step {
             Step::Agent(_) | Step::Wait(_) => true,
             Step::Do(action) => addressed(action),

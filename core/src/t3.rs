@@ -320,14 +320,14 @@ pub fn asks(agent: &str) -> bool {
         )
     })
 }
-const NO_THREAD: &str = "no T3 Code thread yet; its first prompt starts one";
+pub const NO_THREAD: &str = "no T3 Code thread yet; its first prompt starts one";
 
 /// v9 ticket 183: settles the agent's saved thread once its turn is over, with `t3 thread
 /// settle`: it leaves T3 Code's active list, stays saved and shows as idle, and the agent's next
 /// prompt goes to that same thread and brings it back. Nothing is closed or deleted. On a
-/// worker: up to three `t3` calls. Err: why it wasn't settled; then nothing was done. A re-read
-/// that fails after `thread settle` still succeeded is Ok: the settle ran, and T3 didn't say
-/// the new state.
+/// worker: up to three `t3` calls. Err: why it wasn't settled; then nothing was done, unless the
+/// call was cut short, which the error says. A re-read that fails after `thread settle` still
+/// succeeded is Ok: the settle ran, and T3 didn't say the new state.
 pub fn settle(agent: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
     settle_with(agent, &mut |args| {
         let limit = match args.get(1).map(String::as_str) {
@@ -342,8 +342,10 @@ pub fn settle_with(
     agent: &str,
     run: &mut dyn FnMut(&[String]) -> Result<String>,
 ) -> Result<String> {
-    let id =
-        saved_thread(agent).ok_or("it has no T3 Code thread yet; its first prompt starts one")?;
+    settle_thread(agent, run).map_err(|e| format!("settle {agent}'s thread: {e}").into())
+}
+fn settle_thread(agent: &str, run: &mut dyn FnMut(&[String]) -> Result<String>) -> Result<String> {
+    let id = saved_thread(agent).ok_or(NO_THREAD)?;
     let before = shown(&id, "0", run)?;
     match before.report.state {
         AgentState::Thinking => return Err("it is working; settle it once its turn is over".into()),
@@ -364,24 +366,24 @@ pub fn settle_with(
             GONE.to_owned()
         } else if lacks_settle(&e) {
             "the installed T3 CLI has no `t3 thread settle`; update T3 Code".to_owned()
+        } else if e.contains("timed out") || e.contains("cancelled;") {
+            format!("{e}; it may be settled: look in T3 Code")
         } else {
-            format!("T3 Code thread settle: {e}")
+            e
         }
     })?;
     match shown(&id, "0", run) {
         Ok(after) => {
-            let state = after.report.state;
+            let settled = after.settled;
             lock().insert(
                 agent.into(),
                 (Instant::now(), Some(Seen::Thread(Box::new(after)))),
             );
-            Ok(match state {
-                AgentState::Idle => {
-                    format!("Settled {agent}'s thread; its next prompt brings it back.")
-                }
-                state => format!(
-                    "Asked T3 Code to settle {agent}'s thread; it shows it as {}",
-                    state.label()
+            // Not its state: an interrupted thread is idle without being settled.
+            Ok(match settled {
+                true => format!("Settled {agent}'s thread; its next prompt brings it back."),
+                false => format!(
+                    "Asked T3 Code to settle {agent}'s thread, but it doesn't show it as settled"
                 ),
             })
         }
@@ -609,7 +611,8 @@ mod tests {
         assert_eq!(calls, std::slice::from_ref(&show));
         // Each reason settles nothing.
         let deleted = "t3: exit status: 1: The thread was not found.";
-        let older = "t3: exit status: 1: error: unknown command 'settle'";
+        // The real t3 0.1.18's words for a subcommand it lacks (29 Dec 2026).
+        let older = "t3: exit status: 1: ERROR\n  Unknown subcommand \"settle\" for \"t3 thread\"";
         for (show_said, settle_said, why) in [
             (
                 Ok(recorded("running")),
@@ -638,7 +641,10 @@ mod tests {
                 _ => show_said.clone().map_err(Into::into),
             })
             .unwrap_err();
-            assert_eq!(error.to_string(), why);
+            assert_eq!(
+                error.to_string(),
+                format!("settle t3-settle's thread: {why}")
+            );
             let tried = show_said.is_ok() && !why.starts_with("it is");
             assert_eq!(settles, usize::from(tried), "{why}");
         }
@@ -646,8 +652,42 @@ mod tests {
         let error = settle_with(agent, &mut |_| panic!("nothing is asked")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "it has no T3 Code thread yet; its first prompt starts one"
+            "settle t3-settle's thread: no T3 Code thread yet; its first prompt starts one"
         );
+    }
+
+    /// A thread that was interrupted already reads as idle, so only T3's own word says it is
+    /// settled. A settle cut short may have reached T3, and says so.
+    #[test]
+    fn a_settle_is_claimed_only_when_t3_says_so() {
+        let agent = "t3-settle-claim";
+        forget(agent).unwrap();
+        prompt(agent, "/w", "t3", "first", &mut |_| Ok(recorded("start"))).unwrap();
+        let mut idle: Value = serde_json::from_str(&recorded("done")).unwrap();
+        idle["thread"]["status"] = "interrupted".into();
+        let said = settle_with(agent, &mut |args| match args[1].as_str() {
+            "settle" => Ok(String::new()),
+            _ => Ok(idle.to_string()),
+        })
+        .unwrap();
+        assert_eq!(
+            said,
+            "Asked T3 Code to settle t3-settle-claim's thread, but it doesn't show it as settled"
+        );
+        for cut in ["t3 dispatch timed out", "action cancelled; preserved"] {
+            let error = settle_with(agent, &mut |args| match args[1].as_str() {
+                "settle" => Err(cut.into()),
+                _ => Ok(idle.to_string()),
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "settle t3-settle-claim's thread: {cut}; it may be settled: look in T3 Code"
+                )
+            );
+        }
+        forget(agent).unwrap();
     }
 
     /// After `thread settle` ran, a failed re-read is not a failed settle: T3 was asked, and
