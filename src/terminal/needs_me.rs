@@ -1,14 +1,12 @@
 //! The needs-me button (Answer the waiting agent): the agents waiting on the user, on every host,
 //! one after another. And the page "What needs me?" (v9 ticket 188), which only lists them.
 
-use super::{AGENT, AgentRow, Open};
+use super::cursor::Drawn;
+use super::{AGENT, AgentRow};
 use super::{AnswerTarget, Pages, STATUS_EVERY, Terminal, mappings};
 use crate::{Result, actions::Action, status::AgentState};
 use std::time::Instant;
 use vibeconsole_core::needs::Needs;
-
-/// An agent row by its host, name and folder.
-type Whose = (Option<mappings::Host>, String, Option<String>);
 
 impl Terminal {
     /// v9 ticket 188: a press of What needs me? in a terminal session. The command list opens the
@@ -42,35 +40,16 @@ impl Terminal {
     /// Only from what the session knows: no host is asked and no state changes.
     fn read_needs(&mut self) {
         let told = self.refresh.orca_told();
-        let on = self.needs_places().into_iter().nth(self.menu).flatten();
         let Pages { view, needs, .. } = &mut self.pages;
         let config = view.get_or_insert_default();
         let list = Needs::known(&mut self.agents, &self.lights, config, told);
         *needs = Some((list, Instant::now()));
-        // The cursor stays on its agent when the order changes.
-        let places = self.needs_places();
-        if let Some(at) = places.iter().position(|p| on.is_some() && *p == on) {
-            self.menu = at;
-        }
-    }
-    /// Which agent each row of the page is, as the cursor counts them.
-    fn needs_places(&self) -> Vec<Option<Whose>> {
-        let Some(agents) = self.pages.needs_agents(self.tab) else {
-            return Vec::new();
-        };
-        let rows = self.tab_panes(self.tab, 80, usize::MAX).into_iter();
-        rows.flat_map(|(_, rows)| rows)
-            .map(|(_, open)| match open {
-                Some(Open::Agent(n)) => agents.get(n),
-                _ => None,
-            })
-            .map(|row| row.map(|r| (r.host, r.name.clone(), r.folder.clone())))
-            .collect()
     }
     /// Back to 3 Agents' own rows.
     pub(super) fn leave_needs(&mut self) {
         if self.pages.needs.take().is_some() {
             self.menu = self.tab_rows[self.tab];
+            self.drawn_rows = Drawn::default();
             self.read_view(None);
         }
     }

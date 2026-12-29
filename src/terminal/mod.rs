@@ -2,6 +2,7 @@ mod agent_buttons;
 mod change_agents;
 mod change_input;
 mod crash;
+mod cursor;
 mod detect;
 mod dictation;
 mod history;
@@ -946,6 +947,8 @@ struct Terminal {
     opened_by: Opener,
     /// v9 ticket 188: the page "What needs me?" was asked for.
     needs_wanted: bool,
+    /// v9 ticket 194: the agents of the last frame's rows.
+    drawn_rows: cursor::Drawn,
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
     dictation_capture: Option<(Control, DictationCapture)>,
@@ -2257,6 +2260,7 @@ impl Terminal {
             quit_note: String::new(),
             opened_by: Opener::Enter,
             needs_wanted: false,
+            drawn_rows: cursor::Drawn::default(),
             #[cfg(not(test))]
             handy_running: crate::actions::handy_running,
             #[cfg(test)]
@@ -2866,6 +2870,7 @@ impl Terminal {
         if let Some((tab, entry)) = picked {
             self.tab = tab;
             self.menu = entry;
+            self.drawn_rows = cursor::Drawn::default();
             self.opened_by = Opener::Find; // v7.7 ticket 204: Enter there pauses as /pause
             self.read_view(None);
         }
@@ -20895,21 +20900,16 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
             }
             ui.pages.take_shortcut_clashes(&ui.path);
         }
-        // Refresh Prompts before capturing the displayed row's name and category.
-        if ui.tab == 3 {
-            ui.tick()?;
-        }
+        ui.ask_project_agent()?; // v9 ticket 17
+        // What changes the rows comes before they are read: the row drawn is the one Enter opens.
+        ui.tick()?;
+        ui.stay_on_agent(); // v9 ticket 194
         let running = ui.modes.wanted_run();
         let targets = (ui.tab_panes(ui.tab, 80, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries.into_iter().map(|(_, open)| open))
             .collect::<Vec<_>>();
-        let needs = ui.pages.needs_agents(ui.tab);
-        let in_needs = needs.is_some();
-        let agents = match needs {
-            Some(agents) => agents,
-            None if ui.tab == 0 => ui.agent_rows(),
-            None => Vec::new(),
-        };
+        let in_needs = ui.pages.needs_agents(ui.tab).is_some();
+        let agents = ui.listed_agents();
         let opens = targets.iter().map(Option::is_some).collect::<Vec<_>>();
         // v7.7 ticket 205: until a key reaches Live, a stray Enter goes to the most urgent
         // agent (rows are sorted most urgent first) or releases held keys; it never pauses.
@@ -20926,29 +20926,23 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         if !opens[ui.menu] {
             ui.menu = next_row(&opens, ui.menu, 1).unwrap_or(ui.menu);
         }
-        ui.ask_project_agent()?; // v9 ticket 17
-        let prompt_move = if ui.tab == 3 {
-            let picked = ui.pages.prompt_move(targets[ui.menu]);
-            ui.prompt_move_hint = picked.is_some();
-            ui.draw_frame("")?;
-            picked
-        } else {
-            ui.prompt_move_hint = false;
-            ui.draw("")?;
-            None
-        };
+        let prompt_move = (ui.tab == 3)
+            .then(|| ui.pages.prompt_move(targets[ui.menu]))
+            .flatten();
+        ui.prompt_move_hint = prompt_move.is_some();
+        ui.draw_frame("")?;
         // v7.7 ticket 159: a click on a tab switches to it; on a row it does what Enter does.
         // v7.7 ticket 204: how the row is opened, for a pause's cause. Find leaves "Find"
         // until the cursor moves; a click is a click.
         let key = match ui.key()? {
             Some(Key::Click(column, row)) => match ui.clicked(column, row) {
                 Some(Clicked::Tab(tab)) => Some(Key::Character(b"1234567890"[tab])),
-                Some(Clicked::Entry(entry)) => {
+                Some(Clicked::Entry(entry)) if ui.rows_as_drawn() => {
                     ui.menu = entry;
                     ui.opened_by = Opener::Click;
                     Some(Key::Enter)
                 }
-                None => None,
+                _ => None,
             },
             Some(Key::Enter) if ui.opened_by != Opener::Find => {
                 ui.opened_by = Opener::Enter;

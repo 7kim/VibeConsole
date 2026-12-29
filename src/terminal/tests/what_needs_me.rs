@@ -36,7 +36,7 @@ fn session_of(name: &str, [done, waits]: [&str; 2]) -> (PathBuf, Terminal, Contr
     ui.refresh_agent_states();
     (dir, ui, pad)
 }
-fn play(ui: &mut Terminal, steps: Vec<Step>) -> Vec<String> {
+pub(super) fn play(ui: &mut Terminal, steps: Vec<Step>) -> Vec<String> {
     ui.script = Some(Play {
         steps: steps.into(),
         size: Some((120, 40)),
@@ -237,31 +237,35 @@ fn find_and_the_row_in_3_agents_open_it_too() {
 fn the_cursor_stays_on_its_agent_when_the_order_changes() {
     let [done, waits] = ["wn-moves-up", "wn-answered"];
     let (dir, mut ui, _) = session_of("wn-cursor", [done, waits]);
-    ui.read_view(None);
     ui.what_needs_me();
-    ui.follow_needs();
-    let on = |ui: &Terminal| {
-        let agents = ui.pages.needs_agents(2).unwrap();
-        let rows = ui.tab_panes(2, 80, usize::MAX).into_iter();
-        let open = rows.flat_map(|(_, rows)| rows).nth(ui.menu).unwrap().1;
-        match open {
-            Some(Open::Agent(n)) => agents[n].name.clone(),
-            _ => String::new(),
-        }
+    let screens = play(
+        &mut ui,
+        vec![
+            Step::Key(Down),
+            // The first one is answered: the finished one moves up.
+            Step::With(Box::new(move |ui| {
+                crate::status::write(waits, AgentState::Thinking).unwrap();
+                ui.refresh_agent_states();
+                ui.what_needs_me();
+                Ok(())
+            })),
+            Step::Key(Enter),
+            Step::Key(Escape),
+            Step::Key(Escape), // 3 Agents
+            Step::Key(Escape), // quit
+        ],
+    );
+    let screens = screens.iter().map(|s| plain_rows(s)).collect::<Vec<_>>();
+    let row = |screen: usize| {
+        let mut rows = screens[screen].iter();
+        rows.position(|line| line.contains("> ") && line.contains(&format!("{done} · ")))
+            .unwrap_or_else(|| panic!("{}", screens[screen].join("\n")))
     };
-    ui.menu = (0..9)
-        .find(|at| {
-            ui.menu = *at;
-            on(&ui) == done
-        })
-        .unwrap();
-    let before = ui.menu;
-    // The first one is answered: the finished one moves up.
-    crate::status::write(waits, AgentState::Thinking).unwrap();
-    ui.refresh_agent_states();
-    ui.what_needs_me();
-    ui.follow_needs();
-    assert_eq!(on(&ui), done);
-    assert_ne!(ui.menu, before);
+    assert!(row(2) < row(1), "it moved up, and the cursor with it");
+    let menu = screens[3].join("\n");
+    assert!(
+        menu.contains("Go to it") && menu.contains(&format!("{done} · ")),
+        "{menu}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
