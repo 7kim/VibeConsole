@@ -244,9 +244,13 @@ def page(text, commit):
             + "</article>"
         )
 
-    return f"""<title>VibeConsole Mind Map</title>
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VibeConsole Mind Map</title>
 <meta name="claude:search" content="A mind map of a controller-mapping terminal app: its tabs, devices and action families drawn as a branching tree, with gaps found in the code marked in orange. A dot grid shows which kinds of control can use which families, and cards list each family's actions. Also a feature map or site map.">
-<meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap">
 <style>
 /* Layout: header, then three stacked sections (tabs, the control x family grid, family cards). */
@@ -259,7 +263,7 @@ def page(text, commit):
 @media (prefers-color-scheme: dark) {{ :root:not([data-theme="light"]) {{
   --bg: #111318; --panel: #191c24; --fg: #e5e8ef; --muted: #98a1b5; --line: #2b303d; --accent: #8aa3ff; --on-accent: #111318; --warn: #f0965e; --warn-bg: #2e2019; color-scheme: dark }} }}
 :root[data-theme="dark"] {{ --bg: #111318; --panel: #191c24; --fg: #e5e8ef; --muted: #98a1b5; --line: #2b303d; --accent: #8aa3ff; --on-accent: #111318; --warn: #f0965e; --warn-bg: #2e2019; color-scheme: dark }}
-body {{ background: var(--bg); color: var(--fg); font-family: var(--body); line-height: 1.5;
+body {{ margin: 0; background: var(--bg); color: var(--fg); font-family: var(--body); line-height: 1.5;
   padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 28px 48px; }}
 main {{ max-width: 1180px; margin: 0 auto; display: grid; gap: 40px; }}
 header {{ display: grid; gap: 8px; max-width: 70ch; }}
@@ -293,6 +297,8 @@ figcaption {{ color: var(--muted); font-size: 0.9rem; max-width: 80ch; }}
 figure svg.wide {{ min-width: 860px; }}
 .none {{ color: var(--muted); font-size: 0.85rem; font-style: italic; }}
 </style>
+</head>
+<body>
 <main>
 <header>
   <h1>VibeConsole mind map</h1>
@@ -345,6 +351,8 @@ figure svg.wide {{ min-width: 860px; }}
   </div>
 </section>
 </main>
+</body>
+</html>
 """
 
 
