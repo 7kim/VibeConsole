@@ -351,6 +351,25 @@ fn hook_in(at: &str, window: &str, run: Run) -> bool {
     let said = run(&strings(&["get", "--json", at])).and_then(|said| json(&said));
     said.is_ok_and(|terminal| kind(&terminal, window) == Kind::Agent)
 }
+/// v9 ticket 191: the name by which VibeConsole finds this process's own terminal, at `at`: the
+/// window of an agent there already (`known`), or its name in herdr. None: `at` is another
+/// terminal's, for its first process isn't `leader`.
+pub(crate) fn own(at: &str, leader: u32, known: &[&str], run: Run) -> Result<Option<String>> {
+    let at = address(&at.into()).ok_or("its terminal in herdr has no address on this computer")?;
+    let terminal = json(&run(&strings(&["get", "--json", &at]))?)?;
+    if terminal["state"] != "live" || terminal["pid"] != leader {
+        return Ok(None);
+    }
+    if let Some(window) = (known.iter()).find(|w| kind(&terminal, w) == Kind::Agent) {
+        return Ok(Some((*window).to_owned()));
+    }
+    let name = terminal["name"].as_str().filter(|name| !name.is_empty());
+    let name = name.ok_or("its terminal has no name in herdr; name it there first")?;
+    match find(name, run)? == at {
+        true => Ok(Some(name.to_owned())),
+        false => Err(format!("another terminal in herdr goes by the name {name}").into()),
+    }
+}
 pub(crate) fn find(window: &str, run: Run) -> Result<String> {
     Ok((Rows::ask(run, window)?.place(window)?).ok_or(NOT_RUNNING)?)
 }
@@ -863,6 +882,121 @@ mod tests {
             let (said, tries) = sent(usize::MAX, other);
             assert!(said.is_err() && tries == 1, "{other}: {tries}");
         }
+    }
+    /// v9 ticket 191: a session here is added by the name VibeConsole finds this terminal by; then
+    /// the agent's row shows it running, and a prompt goes there and starts nothing.
+    #[test]
+    fn a_session_adds_itself_by_its_terminals_name() {
+        use crate::agent_change::add_self;
+        use crate::mappings::{Config, Host};
+        use crate::own_terminal::Place;
+        const LEADER: u32 = 689268;
+        let _core = crate::FakeInstalled::set(&["herdr-core"]);
+        let add = |config: &Config, window: String, name: Option<&str>| {
+            let window = Ok(Place {
+                host: Host::Herdr,
+                window,
+            });
+            let me = crate::status::Me {
+                kind: "claude",
+                place: Some(window),
+                folder: Some("/home/user/My Site.v2".into()),
+                ..Default::default()
+            };
+            add_self(config, &me, name, || panic!("Orca is asked"))
+        };
+        let none = Config {
+            agents: vec![],
+            ..Config::default()
+        };
+        // One VibeConsole started, and one it didn't, which says its own status.
+        for theirs in [false, true] {
+            let mut core = Core::new(Some("get"));
+            if theirs {
+                core.said["get"]["argv"] = serde_json::json!(["claude"]);
+                core.said["get"]["labels"] = serde_json::json!({});
+            }
+            let window = own("t9", LEADER, &[], &mut |a| core.run(a))
+                .unwrap()
+                .unwrap();
+            let plan = add(&none, window.clone(), None).unwrap();
+            let agent = &plan.next.agents[0];
+            assert_eq!((&*agent.name, &*agent.window), ("my-site-v2-claude", "tee"));
+            assert_eq!((agent.host, &*agent.launch), (Host::Herdr, "claude"));
+            assert_eq!(plan.next.agent_folder(agent), Some("/home/user/My Site.v2"));
+            assert!(plan.says.contains("this session in herdr"), "{}", plan.says);
+            let rows = Rows::ask(&mut |a| core.run(a), &agent.window).unwrap();
+            assert!(matches!(rows.seen(&agent.window), Seen::Running(Some(_))));
+            let (run, app): (Run, App) = (&mut |a| core.run(a), &mut |_, _| panic!("a tab"));
+            let there = reach(agent, None, &[], run, app, &|| false, &mut || {
+                panic!("started")
+            });
+            let (at, started) = there.unwrap();
+            send(&at, "plan it", &mut |a| core.run(a)).unwrap();
+            assert!(!started);
+            assert_eq!(core.did(), [["send", "--json", "t9", "--", "plan it"]]);
+            // Again: it is that agent, also when its terminal's name was changed since.
+            core.said["get"]["name"] = "other".into();
+            if !theirs {
+                let window = own("t9", LEADER, &["x", "tee"], &mut |a| core.run(a));
+                assert_eq!(window.unwrap().as_deref(), Some("tee"));
+            }
+            let error = add(&plan.next, window, None).err().unwrap().to_string();
+            assert!(error.contains("already agent my-site-v2-claude"), "{error}");
+        }
+        assert!(
+            add(&none, "tee".into(), Some("My"))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("lowercase")
+        );
+    }
+    #[test]
+    fn a_session_that_isnt_certain_here_isnt_added() {
+        const LEADER: u32 = 689268;
+        let asked = |at: &str, leader: u32, edit: &dyn Fn(&mut Value)| {
+            let mut core = Core::new(Some("get"));
+            core.said["get"]["argv"] = serde_json::json!(["claude"]);
+            core.said["get"]["labels"] = serde_json::json!({});
+            edit(&mut core.said);
+            let own = own(at, leader, &[], &mut |a| core.run(a)).map_err(|e| e.to_string());
+            assert!(core.did().is_empty());
+            own
+        };
+        let refused = |edit: &dyn Fn(&mut Value), why: &str| {
+            let error = asked("t9", LEADER, edit).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        };
+        refused(
+            &|said| said["get"]["name"] = Value::Null,
+            "no name in herdr",
+        );
+        refused(
+            &|said| said["get"]["status"] = Value::Null,
+            "reports no status",
+        );
+        let late = own("t9", LEADER, &[], &mut |_| Err("timed out".into()));
+        assert!(late.is_err());
+        refused(
+            &|said| {
+                let mut twin = said["ls"]["terminals"][0].clone();
+                twin["address"] = "t5".into();
+                said["ls"]["terminals"].as_array_mut().unwrap().push(twin);
+            },
+            "two terminals in herdr are tee",
+        );
+        assert!(
+            asked("box/t9", LEADER, &|_| {})
+                .unwrap_err()
+                .contains("no address")
+        );
+        // A tmux, Rex or Orca started in that terminal: its programs have a terminal of their own.
+        assert_eq!(asked("t9", 7, &|_| {}), Ok(None));
+        assert_eq!(
+            asked("t9", LEADER, &|said| said["get"]["pid"] = Value::Null),
+            Ok(None)
+        );
     }
     /// These tests share what is remembered of a space made here.
     static SPACES: Mutex<()> = Mutex::new(());

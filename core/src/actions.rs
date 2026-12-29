@@ -11280,6 +11280,52 @@ mod ensure_tests {
         );
     }
 
+    /// v9 ticket 191: a session of `vibe` that added itself is the agent VibeConsole finds: its row
+    /// runs, and a prompt goes to its window and starts none.
+    #[test]
+    fn a_tmux_session_that_added_itself_gets_the_prompts() {
+        let me = crate::status::Me {
+            kind: "claude",
+            place: Some(Ok(crate::own_terminal::Place {
+                host: crate::mappings::Host::Tmux,
+                window: "api".into(),
+            })),
+            folder: Some("/".into()),
+            ..Default::default()
+        };
+        let none = crate::mappings::Config {
+            agents: vec![],
+            ..crate::mappings::Config::default()
+        };
+        let plan = crate::agent_change::add_self(&none, &me, None, || None).unwrap();
+        let agent = &plan.next.agents[0];
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let mut tmux = |args: &[&str]| -> Result<(bool, String)> {
+            calls.borrow_mut().push(args.join(" "));
+            Ok((
+                true,
+                match args[0] {
+                    "list-windows" => "@1\tclaude\n@2\tapi".into(),
+                    "list-panes" => "0".into(),
+                    _ => String::new(),
+                },
+            ))
+        };
+        assert_eq!(window_alive_by(&agent.window, &mut tmux), Some(true));
+        let mut run = |args: &[&str]| {
+            let (_, said) = tmux(args)?;
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: said.into(),
+                stderr: Vec::new(),
+            })
+        };
+        let (window, id, _) = ensure_agent(&plan.next, agent, &mut run, &mut || Ok(())).unwrap();
+        prompt_into_window("/tmp/p", &window, id.as_deref(), true, &|| false, &mut tmux).unwrap();
+        let calls = calls.into_inner();
+        assert!(calls.iter().all(|c| !c.starts_with("new-")), "{calls:?}");
+        assert_eq!(calls.last().unwrap(), "send-keys -t @2 Enter");
+    }
     /// v7.9 ticket 221: a prompt to a tmux agent lists the `vibe` windows once: the `@N` id
     /// found while making sure the agent runs (or the id tmux prints for a window started
     /// now) is the one the prompt pastes into. `a.b` matches by its exact name, never as

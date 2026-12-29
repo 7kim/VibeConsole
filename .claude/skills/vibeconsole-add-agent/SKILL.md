@@ -25,7 +25,7 @@ You only ask for the change. VibeConsole checks it, says it in words, and saves 
 
    Add `--name "agent-name"` to `agent-add` only when the user gave the agent a name of its own.
 2. Run it without `--save`. It saves nothing and prints the change.
-3. If it refuses, tell the user its reason and stop. Two refusals have a next step:
+3. If it refuses, tell the user its reason and stop. Change nothing in tmux, herdr or Rex yourself to get past it. Two refusals have a next step:
    - **Which session this is can't be told:** don't guess, and don't pass another session's name. If you are an Orca bot and know your own bot name for certain, ask the user whether to use `--bot` with that name.
    - **The agent is used:** show the list of what names it. Ask whether to clear those or move them to another agent, then run it again with `--clear` or `--move-to "other-agent"`, still without `--save`.
 4. Show the user everything it printed, then ask whether to save it.

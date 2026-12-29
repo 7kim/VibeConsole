@@ -6,6 +6,7 @@ use crate::Result;
 use crate::actions::Action;
 use crate::config;
 use crate::mappings::{self, Ability, Agent, Config, Host, simple_name};
+use crate::own_terminal::Place;
 use crate::status::{FOLLOWERS, Me, OrcaSession, one_line};
 use std::path::Path;
 
@@ -112,8 +113,16 @@ pub fn add_self(
     if me.kind.is_empty() {
         return Err(unsure("no agent program VibeConsole knows started this command").into());
     }
+    match &me.place {
+        Some(Ok(place)) => return add_here(config, me, place, name),
+        Some(Err(why)) => {
+            return Err(why.as_str().into());
+        }
+        None => {}
+    }
     let Some(pane) = &me.pane else {
-        return Err(unsure("it doesn't run in an Orca terminal of its own").into());
+        let why = "it runs in no terminal of its own in Orca, tmux, herdr or Rex";
+        return Err(unsure(why).into());
     };
     let live = live().ok_or(NO_ORCA)?;
     let mut here = live
@@ -157,16 +166,64 @@ pub fn add_self(
     let mut agent = new_agent(config, name, &base, &session.kind)?;
     agent.host = host(|host| host.workspaces)?;
     agent.session = Some(id.clone());
+    add_in(config, agent, "Orca", &session.workspace)
+}
+/// v9 ticket 191: adds the session `me` as the agent VibeConsole finds at `place`.
+fn add_here(config: &Config, me: &Me, place: &Place, name: Option<&str>) -> Result<Plan> {
+    let host = place.host.backend();
+    let window = &place.window;
+    let there = |a: &&Agent| a.host == place.host && a.window == *window;
+    if let Some(agent) = config.agents.iter().find(there) {
+        return Err(format!("validation: this session is already agent {}", agent.name).into());
+    }
+    let folder = me.folder.as_deref();
+    let folder =
+        folder.ok_or("validation: the folder of this session can't be read. Nothing changed")?;
+    let mut agent = if host.named && !crate::herdr::core() {
+        // The older herdr finds an agent by its name alone.
+        if name.is_some_and(|name| name != window) {
+            return Err(format!("validation: herdr calls this session {window}, and VibeConsole finds it only by that name; leave --name out, or rename it in herdr. Nothing changed").into());
+        }
+        new_agent(config, Some(window), "", window)?
+    } else {
+        let last = Path::new(folder).file_name().unwrap_or_default();
+        let base = format!("{}-{}", last.to_string_lossy(), me.kind);
+        let base = match host.named {
+            true => herdr_base(&base),
+            false => base,
+        };
+        // Its reports go by the name it was started with.
+        let free = |named: &&str| {
+            new_name(config, named).is_ok() && (!host.named || mappings::herdr_name(named))
+        };
+        let name = name.or(me.named.as_deref().filter(free));
+        new_agent(config, name, &base, me.kind)?
+    };
+    // Checks the name it has there, too.
+    agent = Agent::new(&agent.name, &agent.launch, window)
+        .map_err(|_| format!("validation: {:?}, its name in {}, can't be saved: use letters, digits, - and _ there. Nothing changed", one_line(window), host.text))?;
+    agent.host = place.host;
+    add_in(config, agent, host.text, folder)
+}
+/// A name herdr takes, with room for a number behind it.
+fn herdr_base(base: &str) -> String {
+    let plain = |c: char| match c.is_ascii_alphanumeric() || c == '_' {
+        true => c.to_ascii_lowercase(),
+        false => '-',
+    };
+    let base = base.chars().map(plain).collect::<String>();
+    let base = base.trim_start_matches(|c: char| !c.is_ascii_lowercase());
+    base.chars().take(29).collect()
+}
+/// Adds `agent` in the project of `folder`, made when there is none.
+fn add_in(config: &Config, mut agent: Agent, place: &str, folder: &str) -> Result<Plan> {
     let mut next = config.clone();
-    let project = next.adopt_folder(&session.workspace);
+    let project = next.adopt_folder(folder);
     let new = match config.project(&project) {
         Some(_) => "",
         None => " (new)",
     };
-    let what = format!(
-        "this session in Orca, in project {project}{new}: {}",
-        session.workspace
-    );
+    let what = format!("this session in {place}, in project {project}{new}: {folder}");
     agent.project = Some(project);
     add(next, agent, &what)
 }
@@ -733,6 +790,7 @@ mod tests {
             agent: None,
             kind: "claude",
             pane: pane.map(str::to_owned),
+            ..Me::default()
         };
         let here = me(Some("tab:leaf"));
         let config = Config {
@@ -793,6 +851,87 @@ mod tests {
             ..here
         };
         assert!(refused(add_self(&config, &own, None, all)).contains("already agent api"));
+    }
+    /// v9 ticket 191.
+    #[test]
+    fn a_session_outside_orca_is_added_where_it_runs_or_told_why_not() {
+        let config = Config {
+            agents: vec![],
+            ..Config::default()
+        };
+        let no_orca = || panic!("Orca is asked");
+        let me = |host, window: &str| Me {
+            kind: "claude",
+            place: Some(Ok(Place {
+                host,
+                window: window.into(),
+            })),
+            folder: Some("/work/app".into()),
+            ..Me::default()
+        };
+        let api = me(Host::Tmux, "api");
+        let plan = add_self(&config, &api, None, no_orca).unwrap();
+        let added = &plan.next.agents[0];
+        assert_eq!((&*added.name, &*added.window), ("app-claude", "api"));
+        assert_eq!((added.host, &*added.launch), (Host::Tmux, "claude"));
+        assert_eq!(
+            (plan.next.agent_folder(added), added.octave),
+            (Some("/work/app"), 1)
+        );
+        assert!(
+            plan.says
+                .contains("this session in tmux, in project app (new): /work/app"),
+            "{}",
+            plan.says
+        );
+        // The older herdr: its own name there, in every field.
+        let old = add_self(&config, &me(Host::Herdr, "docs"), None, no_orca).unwrap();
+        let old = &old.next.agents[0];
+        assert_eq!([&*old.name, &*old.window, &*old.launch], ["docs"; 3]);
+        // The name it was started with goes before the folder's, unless it is taken.
+        let started = Me {
+            named: Some("api-old".into()),
+            ..api.clone()
+        };
+        let again = add_self(&config, &started, None, no_orca).unwrap();
+        assert_eq!(again.next.agents[0].name, "api-old");
+
+        let mut other = plan.next.clone();
+        other.agents[0].host = Host::Rex;
+        let nowhere = Me {
+            place: Some(Err("process: late".into())),
+            ..api.clone()
+        };
+        let unread = Me {
+            folder: None,
+            ..api.clone()
+        };
+        for (config, me, name, why) in [
+            (&plan.next, &api, None, "already agent app-claude"),
+            (&other, &api, None, "must be unique"),
+            (&config, &nowhere, None, "process: late"),
+            (
+                &config,
+                &unread,
+                None,
+                "folder of this session can't be read",
+            ),
+            (
+                &config,
+                &me(Host::Tmux, "a b"),
+                None,
+                "its name in tmux, can't be saved",
+            ),
+            (
+                &config,
+                &me(Host::Herdr, "docs"),
+                Some("x"),
+                "herdr calls this session docs",
+            ),
+        ] {
+            let error = refused(add_self(config, me, name, no_orca));
+            assert!(error.contains(why), "{why}: {error}");
+        }
     }
     #[test]
     fn a_reply_asks_for_exactly_one_change() {

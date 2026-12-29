@@ -26,6 +26,7 @@ pub mod midi;
 pub mod motion;
 pub mod needs;
 pub mod numbers;
+pub mod own_terminal;
 pub mod passwords;
 pub mod projects;
 pub mod replay;

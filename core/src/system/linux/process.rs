@@ -75,6 +75,12 @@ pub fn environment(pid: u32) -> Vec<Vec<u8>> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
     environ.split(|b| *b == 0).map(<[u8]>::to_vec).collect()
 }
+/// The folder a process works in; None: it can't be read, or is gone.
+pub fn folder(pid: u32) -> Option<String> {
+    let folder = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    let folder = folder.is_dir().then_some(folder)?;
+    folder.into_os_string().into_string().ok()
+}
 /// When the machine started.
 pub fn booted() -> Option<SystemTime> {
     let stat = std::fs::read_to_string("/proc/stat").ok()?;

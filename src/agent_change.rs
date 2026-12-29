@@ -173,6 +173,7 @@ mod tests {
             agent: None,
             kind: "claude",
             pane: Some("tab:leaf".into()),
+            ..Me::default()
         };
         let orca = std::fs::read_to_string("testdata/orca-bots.json").unwrap();
         assert!(orca.contains("tab:leaf") && !orca.contains(r#""orcaSessionId": "0""#));

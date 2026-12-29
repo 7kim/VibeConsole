@@ -61,8 +61,10 @@ fn command(args: &[String]) -> Result<Command> {
     Ok(command)
 }
 pub(crate) fn ours(pid: u32, window: &str) -> Option<bool> {
+    marked(&crate::system::process::environment(pid), window)
+}
+fn marked(set: &[Vec<u8>], window: &str) -> Option<bool> {
     let mark = format!("{MARK}={window}");
-    let set = crate::system::process::environment(pid);
     // Rex sets some for every program, so none at all is one of another account, or just ended.
     set.iter()
         .any(|v| !v.is_empty())
@@ -314,6 +316,32 @@ fn record(said: &Value) -> Option<Report> {
     signal_of(&said["state"], &said["kind"], &said["msg"], at)
 }
 
+/// v9 ticket 191: the window whose agent this process's own terminal, `block`, is, by the mark its
+/// first process was started with. None: `block` is another terminal's, for that isn't `leader`.
+pub(crate) fn own(
+    block: &str,
+    leader: u32,
+    started_with: &dyn Fn(u32) -> Vec<Vec<u8>>,
+    run: Run,
+) -> Result<Option<String>> {
+    let block = id(&block.into()).ok_or("its terminal in Rex has no usable ID")?;
+    let process = ask(run, &["block", "call", "-b", &block, "process"])?;
+    if process["child"]["pid"] != leader {
+        return Ok(None);
+    }
+    let mark = format!("{MARK}=");
+    let window = (started_with(leader).iter())
+        .find_map(|v| std::str::from_utf8(v).ok()?.strip_prefix(&mark).map(str::to_owned))
+        .ok_or("VibeConsole reaches only what it started in Rex, and it didn't start this; add an agent in 3 Agents and start it from there")?;
+    let ours: Ours = &|pid, window| marked(&started_with(pid), window);
+    match Rows::ask(run, ours, Some(&window))?.place(&window)? {
+        Some(place) if place.block == block => Ok(Some(window)),
+        _ => Err(format!(
+            "it is no longer in the session {LABEL}{window} VibeConsole started it in"
+        )
+        .into()),
+    }
+}
 fn find(window: &str, run: Run, ours: Ours) -> Result<Place> {
     Ok((Rows::ask(run, ours, Some(window))?.place(window)?).ok_or(NOT_RUNNING)?)
 }
@@ -803,6 +831,90 @@ mod tests {
     }
     fn tee() -> crate::mappings::Agent {
         crate::mappings::Agent::new("tee", "claude --model 'x y'; $(z)", "tee").unwrap()
+    }
+
+    /// v9 ticket 191: a session VibeConsole started is added by its mark, as the agent of the same
+    /// session in Rex; then its row shows it running, and a prompt goes there and starts nothing.
+    #[test]
+    fn a_session_adds_itself_by_the_mark_it_was_started_with() {
+        use crate::agent_change::add_self;
+        use crate::mappings::Config;
+        let set = |pid| match pid == AGENT_PID {
+            true => vec![b"VIBECONSOLE_REX=tee".to_vec(), b"REX_BLOCK=x".to_vec()],
+            false => vec![b"REX_BLOCK=x".to_vec()],
+        };
+        let mut rex = Rex::new();
+        let window = own(BLOCK, AGENT_PID, &set, &mut |a| rex.run(a))
+            .unwrap()
+            .unwrap();
+        let me = crate::status::Me {
+            kind: "claude",
+            place: Some(Ok(crate::own_terminal::Place {
+                host: Host::Rex,
+                window,
+            })),
+            folder: Some("/srv/app".into()),
+            named: Some("tee-old".into()),
+            ..Default::default()
+        };
+        let none = Config {
+            agents: vec![],
+            ..Config::default()
+        };
+        let add = |config: &Config| add_self(config, &me, None, || panic!("Orca is asked"));
+        let plan = add(&none).unwrap();
+        let agent = &plan.next.agents[0];
+        // Its reports go by the name it was started with.
+        assert_eq!((&*agent.name, &*agent.window), ("tee-old", "tee"));
+        assert_eq!((agent.host, &*agent.launch), (Host::Rex, "claude"));
+        assert_eq!(plan.next.agent_folder(agent), Some("/srv/app"));
+        let ours: Ours = &|pid, window| marked(&set(pid), window);
+        let rows = Rows::ask(&mut |a| rex.run(a), ours, None).unwrap();
+        assert!(rows.state(&agent.window).is_some());
+        let run: Run = &mut |a| rex.run(a);
+        let there = reach(agent, None, &[], run, ours, &mut || panic!("started"));
+        let (place, started) = there.unwrap();
+        send(&place, "plan it", true, &mut |a| rex.run(a)).unwrap();
+        assert!(!started);
+        let typed = "\x1b[200~plan it\x1b[201~\r";
+        assert_eq!(
+            rex.did(),
+            [["send", "--autostart=false", "-b", BLOCK, "--", typed]]
+        );
+        let error = add(&plan.next).err().unwrap().to_string();
+        assert!(error.contains("already agent tee-old"), "{error}");
+
+        // What isn't certain, and what VibeConsole can't reach.
+        let refused =
+            |block: &str, set: &dyn Fn(u32) -> Vec<Vec<u8>>, edit: &dyn Fn(&mut Rex), why: &str| {
+                let mut rex = Rex::new();
+                edit(&mut rex);
+                let said = own(block, AGENT_PID, set, &mut |a| rex.run(a));
+                let error = said.unwrap_err().to_string();
+                assert!(error.contains(why), "{why}: {error}");
+                assert!(rex.did().is_empty());
+            };
+        refused(
+            BLOCK,
+            &|_| vec![b"A=b".to_vec()],
+            &|_| {},
+            "didn't start this",
+        );
+        refused("--all", &set, &|_| {}, "no usable ID");
+        refused(
+            BLOCK,
+            &set,
+            &|rex| rex.starts = true,
+            "no longer in the session vibe-tee",
+        );
+        refused(
+            BLOCK,
+            &set,
+            &|rex| rex.said["process"] = "late".into(),
+            "not JSON",
+        );
+        // A tmux, herdr or Orca started in that terminal: a terminal of its own.
+        assert_eq!(own(BLOCK, 7, &set, &mut |a| rex.run(a)).unwrap(), None);
     }
 
     #[test]

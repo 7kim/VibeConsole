@@ -2,6 +2,7 @@
 use crate::Result;
 use crate::config::place::at;
 use crate::feedback::Settings;
+use crate::own_terminal::{Here, Place};
 use crate::system::process;
 use std::path::{Path, PathBuf};
 
@@ -295,11 +296,33 @@ pub fn command(args: &[String]) -> Result<()> {
     reported
 }
 
+/// The agent this hook's session is: (v9 ticket 191) the one whose tmux window is its own terminal,
+/// such as a session that was added while it ran, else the one it was started as. The window
+/// goes first: tmux hands the name session `vibe` was started with to every window opened later.
+/// Best effort: where tmux or the config can't tell, it reports as before.
+fn hook_agent() -> Option<String> {
+    let by_window = || {
+        std::env::var_os("TMUX_PANE")?;
+        let config = crate::mappings::read_config(&crate::mappings::config_path().ok()?).ok()?;
+        let agents = (config.agents.iter()).filter(|a| a.host.backend().windows);
+        let agents = agents.collect::<Vec<_>>();
+        agents.first()?;
+        let leader = process::terminal_leader(agent_process().0)?;
+        let window = crate::own_terminal::vibe_window_of(leader, &mut crate::own_terminal::ask)?;
+        Some(agents.iter().find(|a| a.window == window)?.name.clone())
+    };
+    by_window().or_else(|| {
+        std::env::var(AGENT_ENV)
+            .ok()
+            .filter(|name| !name.is_empty())
+    })
+}
+
 fn report(agent: String, state: AgentState, hook: bool) -> Result<()> {
     let agent = if hook {
-        match std::env::var(AGENT_ENV) {
-            Ok(name) if !name.is_empty() => name,
-            _ => return session_hook(state),
+        match hook_agent() {
+            Some(name) => name,
+            None => return session_hook(state),
         }
     } else {
         agent
@@ -334,8 +357,11 @@ fn report_named(
         let _ = keep_pane(&dir, agent, &pane);
     }
     // v7.9 ticket 15: best effort; only a single-use prompt's note loses its session id.
-    if let (Some((id, program)), Ok(dir)) = (session_program, state_dir()) {
-        let _ = keep_last_session(&dir, agent, id, program);
+    if let (Some((id, program)), Ok(dir)) = (session_program, state_dir())
+        && keep_last_session(&dir, agent, id, program).is_ok()
+    {
+        // What it said before it was added as this agent (v9 ticket 191).
+        let _ = std::fs::remove_file(dir.join(format!("session-{id}")));
     }
     Ok(())
 }
@@ -614,12 +640,12 @@ pub fn event_command(args: &[String]) -> Result<()> {
         {
             return Ok(());
         }
-        match std::env::var(AGENT_ENV) {
-            Ok(agent) if !agent.is_empty() => {
+        match hook_agent() {
+            Some(agent) => {
                 let session_program = Some((event.session_id.as_str(), tool.program));
                 report_named(&agent, event.state, true, session_program, session)
             }
-            _ => session(),
+            None => session(),
         }
     })()
     .map_err(|e| format!("agent-event: recording the state: {e}"));
@@ -1659,25 +1685,44 @@ pub struct Me {
     pub kind: &'static str,
     /// Its own pane in Orca.
     pub pane: Option<String>,
+    /// v9 ticket 191: its own terminal in tmux, herdr or Rex, or why it can't be reached there;
+    /// None: it runs in none of them.
+    pub place: Option<std::result::Result<Place, String>>,
+    /// The folder it works in.
+    pub folder: Option<String>,
+    /// The agent it was started as, which its reports go by.
+    pub named: Option<String>,
 }
 impl Me {
     pub fn find(config: &crate::mappings::Config) -> Self {
         let (pid, kind) = agent_process();
         // An agent program with no terminal, such as Codex's shared server, keeps the variables of
         // whoever started it; so does all that runs in a tmux, herdr or Rex started in a pane.
-        let own = process::terminal_leader(pid).is_some();
-        let nested = ["TMUX_PANE", "HC_TERMINAL_ID", "REX_BLOCK"];
-        let nested = nested.iter().any(|name| std::env::var_os(name).is_some());
-        let named = std::env::var(AGENT_ENV).ok();
+        let leader = process::terminal_leader(pid);
+        let var = |name: &str| std::env::var(name).ok();
+        let place = leader.and_then(|leader| {
+            let here = Here {
+                leader,
+                agents: &config.agents,
+                var: &var,
+                started_with: &process::environment,
+            };
+            here.place(&mut crate::own_terminal::ask)
+        });
+        let nested = (crate::own_terminal::VARIABLES.iter()).any(|n| std::env::var_os(n).is_some());
+        let named = var(AGENT_ENV);
         let agent = (config.agents.iter()).find(|a| named.as_ref() == Some(&a.name));
         let agent = agent
             .filter(|a| own_window(pane_window().as_deref(), &a.window) || own_terminal(a))
             .map(|a| a.name.clone());
-        let pane = std::env::var("ORCA_AGENT_PANE").ok();
+        let pane = var("ORCA_AGENT_PANE");
         Self {
             agent,
             kind,
-            pane: pane.filter(|pane| own && !nested && valid_pane(pane)),
+            pane: pane.filter(|pane| leader.is_some() && !nested && valid_pane(pane)),
+            place,
+            folder: process::folder(pid),
+            named,
         }
     }
 }
