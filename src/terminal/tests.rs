@@ -30930,6 +30930,107 @@ fn single_use_is_picked_when_writing_and_done_restores_prompts() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A single-use prompt written inside New sequence or Edit sequence keeps its mark when the
+/// sequence is saved; a sequence deleted, or a name taken, while the editor is open is
+/// refused and the other writer's save stays.
+#[test]
+fn saving_a_sequence_keeps_what_was_saved_while_its_editor_was_open() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-seq-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    mappings::save(&path, &[]).unwrap();
+    // Add step › New prompt (`above` rows down) › name › Write your own, single use › text ›
+    // Ctrl+S › first target › Paste and Enter.
+    let add = |above: usize, name: &str| {
+        let mut keys = vec![Enter];
+        keys.extend(std::iter::repeat_n(Down, above));
+        keys.push(Enter);
+        keys.extend(typed(name));
+        keys.extend([Enter, Down, Down, Enter]);
+        keys.extend(typed("Do it once"));
+        keys.extend([CtrlS, Enter, Down, Enter]);
+        keys
+    };
+    // New sequence seq1 › Add step 1 › Done.
+    let mut keys = typed("seq1");
+    keys.push(Enter);
+    keys.extend(add(0, "once"));
+    keys.extend([Down, Down, Enter]);
+    let mut ui = Script {
+        keys: keys.into(),
+        ..Default::default()
+    };
+    sequence_choice(&mut ui, &path, 0).unwrap();
+    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+    let saved = mappings::load_config(&path).unwrap();
+    assert_eq!(saved.sequences[0].0, "seq1");
+    assert_eq!(saved.sequences[0].1.len(), 1);
+    assert_eq!(saved.single_use, ["once"], "New sequence");
+    // seq1 › Edit › Add step 2 › Done.
+    let mut keys = vec![Enter, Down];
+    keys.extend(add(1, "twice"));
+    keys.extend([Down, Down, Down, Enter]);
+    let mut ui = Script {
+        keys: keys.into(),
+        ..Default::default()
+    };
+    sequence_choice(&mut ui, &path, 0).unwrap();
+    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+    let saved = mappings::load_config(&path).unwrap();
+    assert_eq!(saved.sequences[0].1.len(), 2);
+    assert_eq!(saved.single_use, ["once", "twice"], "Edit sequence");
+
+    // Before the last key (Done), another writer renames seq1 to seq2.
+    let refused = |index: usize, keys: Vec<Key>, message: &str| {
+        let other = path.clone();
+        let mut ui = Script {
+            change: Some((
+                keys.len() - 1,
+                Box::new(move || {
+                    let mut config = mappings::load_config(&other).unwrap();
+                    config.sequences[0].0 = "seq2".into();
+                    mappings::save_config(&other, &config).unwrap();
+                }),
+            )),
+            keys: [&keys[..], &[Enter]].concat().into(), // Not saved › Back
+            ..Default::default()
+        };
+        sequence_choice(&mut ui, &path, index).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(ui.change.is_none(), "the change ran");
+        assert!(
+            ui.screens.iter().any(|s| s.contains(message)),
+            "{:?}",
+            ui.screens.last()
+        );
+        let now = mappings::load_config(&path).unwrap();
+        assert_eq!(
+            now.sequences,
+            [("seq2".into(), saved.sequences[0].1.clone())]
+        );
+        now
+    };
+    // Edit › Done: seq1 is gone.
+    refused(
+        0,
+        vec![Enter, Down, Down, Down, Enter],
+        "saved prompt sequence seq1 was renamed or deleted meanwhile",
+    );
+    // New sequence seq2 (free when typed) › Add step 1 › Done: seq2 is taken.
+    let mut config = mappings::load_config(&path).unwrap();
+    config.sequences[0].0 = "seq1".into();
+    mappings::save_config(&path, &config).unwrap();
+    let mut keys = typed("seq2");
+    keys.push(Enter);
+    keys.extend(add(2, "third"));
+    keys.extend([Down, Down, Enter]);
+    let now = refused(1, keys, "prompt sequence name seq2 was taken meanwhile");
+    assert_eq!(now.single_use, ["once", "twice", "third"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 271: a prompt's menu switches Single use on and off, saving each time;
 /// the title follows; a failed save keeps the file and the flag as they were.
 #[test]

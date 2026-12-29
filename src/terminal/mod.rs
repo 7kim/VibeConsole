@@ -18666,8 +18666,7 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             else {
                 return Ok(());
             };
-            config.sequences.push((name, steps));
-            return mappings::save_config(path, &config);
+            return save_prompt_sequence(path, name, steps, true);
         }
         let Some((name, _)) = config.sequences.get(index).cloned() else {
             return Err("file I/O: that sequence is gone; reopen Saved prompt sequences".into());
@@ -18682,8 +18681,7 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 if let Some(Action::PromptSequence(steps)) =
                     prompt_sequence_action(ui, path, Some(&steps))?
                 {
-                    config.sequences[index].1 = steps;
-                    mappings::save_config(path, &config)?;
+                    save_prompt_sequence(path, name, steps, false)?;
                 }
                 Ok(())
             }

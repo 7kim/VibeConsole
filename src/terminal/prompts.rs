@@ -11,6 +11,34 @@ pub(super) fn prompt_name(name: &str) -> bool {
     mappings::simple_name(name) && name != DONE
 }
 
+/// Save prompt sequence `name` (`new`: add it) into the config as it is now: its editor saves
+/// prompts of its own meanwhile (single use, project), which an older copy would undo.
+pub(super) fn save_prompt_sequence(
+    path: &Path,
+    name: String,
+    steps: Vec<crate::actions::Action>,
+    new: bool,
+) -> Result<()> {
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
+    match config.sequences.iter_mut().find(|(n, _)| *n == name) {
+        Some(_) if new => {
+            return Err(format!(
+                "validation: prompt sequence name {name} was taken meanwhile; nothing saved"
+            )
+            .into());
+        }
+        Some(saved) => saved.1 = steps,
+        None if new => config.sequences.push((name, steps)),
+        None => {
+            return Err(format!(
+                "file I/O: saved prompt sequence {name} was renamed or deleted meanwhile; nothing saved"
+            )
+            .into());
+        }
+    }
+    mappings::save_config(path, &config)
+}
+
 /// Edit (or create) prompt `name` on a hidden copy, then rename it into place: a failed or
 /// empty edit keeps the old prompt.
 pub(super) fn edit_prompt(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
