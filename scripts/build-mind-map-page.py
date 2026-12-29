@@ -3,12 +3,17 @@
 generate (v7.9 ticket 21; tickets 76 and this page's redesign, 30 Nov 2026).
 
     python3 scripts/build-mind-map-page.py [out.html]
+    python3 scripts/build-mind-map-page.py --check
 
 Reads docs/mind-map.md only and never changes it. The page has three parts: the tabs and
 their rows, a grid of which controls can use which action families, and every family with
 the actions it lists. Publish the output as index.html to the same artifact, never a new one:
 "VibeConsole Mind Map", https://claude.ai/artifact/52wdc2tLCaxth9cTWCJ9cL
-(slug 20a9f74d-55a2-4dd0-8fc1-bdec050a4e99; v7.9 ticket 186)."""
+(slug 20a9f74d-55a2-4dd0-8fc1-bdec050a4e99; v7.9 ticket 186).
+
+Build from a clean, pushed master, publish, then set PUBLISHED to the commit the page names.
+`--check` (version-end runs it) says when docs/mind-map.md has changed since that commit. It
+only reports: nothing is published and the exit is 0."""
 import html
 import re
 import subprocess
@@ -16,6 +21,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PUBLISHED = "214c20b"  # the commit the live page was built from (v9 ticket 196)
 NODE = re.compile(r'^( *)n\d+\["`(.*)`"\]$')
 
 
@@ -82,7 +88,7 @@ def matrix(families, kinds):
         if not any(offered):
             out.append(
                 f'<text x="{label_w + 8}" y="{y + 17}" font-size="12" font-style="italic" '
-                f'fill="currentColor" fill-opacity="0.6">not offered on any control</text>'
+                f'fill="currentColor" fill-opacity="0.6">none</text>'
             )
         for i, yes in enumerate(offered):
             if yes:
@@ -304,7 +310,7 @@ figure svg.wide {{ min-width: 860px; }}
 </section>
 <section>
   <h2>Gaps</h2>
-  <p class="lede">The rule they test: a risky control fires only after a one-second hold, and a release, pause or clear cancels it. Today the hold is forced for terminal commands, the two Fedora updates, Suspend, Controller off and sequences with one of those as a direct step; for everything else it's a choice in Configure ("Fire when").</p>
+  <p class="lede">The rule they test: a risky control fires only after a one-second hold, and a release, pause or clear cancels it. Today the hold is forced for terminal commands, an app that closes on its second press, the two Fedora updates, Suspend, Shut down, Restart, Log out, Empty trash and Controller off. A sequence is held when one of its steps is, also inside a saved sequence, except a terminal command or an app. For everything else it's a choice in Configure ("Fire when").</p>
   <figure>
     <div class="scroll">
 {press_svg(hold_gaps).replace("<svg ", '<svg class="wide" ', 1)}
@@ -328,7 +334,7 @@ figure svg.wide {{ min-width: 860px; }}
     <div class="scroll">
 {matrix([short(f) for f, _ in families], kinds)}
     </div>
-    <figcaption>A dot means Configure offers that family for that kind of control. Pads, piano keys and Xbox buttons take press actions; knobs and the joystick take a smaller set. Xbox buttons: {html.escape(buttons)}.</figcaption>
+    <figcaption>A dot means Configure offers that family for that kind of control; "none" means no control is offered it. Pads, piano keys and Xbox buttons take press actions; knobs and the joystick take a smaller set. Xbox buttons: {html.escape(buttons)}.</figcaption>
   </figure>
 </section>
 <section>
@@ -342,7 +348,20 @@ figure svg.wide {{ min-width: 860px; }}
 """
 
 
+def check():
+    """One line when the live page is behind docs/mind-map.md; nothing when it's current."""
+    then = subprocess.run(
+        ["git", "-C", str(ROOT), "show", f"{PUBLISHED}:docs/mind-map.md"], capture_output=True, text=True
+    )
+    if then.returncode:
+        print(f"can't tell if the mind map page is current: commit {PUBLISHED} isn't in this clone")
+    elif then.stdout != (ROOT / "docs" / "mind-map.md").read_text():
+        print(f"publish the mind map again: docs/mind-map.md changed since {PUBLISHED}")
+
+
 def main():
+    if sys.argv[1:] == ["--check"]:
+        return check()
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "mind-map.html"
     text = (ROOT / "docs" / "mind-map.md").read_text()
     commit = subprocess.run(
