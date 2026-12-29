@@ -50,7 +50,7 @@ def crash(thread, silent=False):
             assert run.child.poll() is None, "the run ended before it could wait for the Akai"
         code = run.child.wait(timeout=10)
         assert code == 1, code
-        d.wait('Error: "crash: ', since=mark)
+        d.wait('Error: crash: ', since=mark)
         assert d.recorded() == ["key KEY_LEFTSHIFT down", "key KEY_LEFTSHIFT up"], d.recorded()
         assert silent or bytes(akai.ram) == before, "the Akai isn't as it was"
         lights = "the Akai's lights aren't confirmed: " if silent else "the Akai's lights restored and read back"
