@@ -9,6 +9,7 @@ Run: uv run scripts/emulate/check-why-agent.py (VIBECONSOLE_BINARY=… for the i
 
 v9 ticket 192: then a real session on the same home: Enter on an agent in 3 Agents says the same cause and fix,
 at once, also while Rex, herdr and T3 Code (scripts that sleep) don't answer, and it writes nothing.
+v9 ticket 193: with no agent at all, Orca's terminals and bots are listed too.
 
 The home of check-needs-me.py, with more agents. No USB device, MIDI port, service, agent or Orca of yours is asked.
 """
@@ -196,6 +197,36 @@ def session(home, tool):
         print("ok: Orca silent: not known yet, then no answer, at once; a tmux that hangs is given up after a second")
 
 
+def nobody(home):
+    """v9 ticket 193: no agent at all: Orca's terminals and bots are listed all the same."""
+    tool = make(home)
+    file = home / ".config/vibeconsole/agents.json"
+    file.write_text(json.dumps(json.loads(file.read_text()) | {"agents": []}))
+    (home / "asked.log").unlink(missing_ok=True)
+
+    def orca():
+        return [line for line in lines(tool, "--all") if line.startswith("Orca ") or line.startswith("Orca:")]
+
+    said = orca()
+    for bot in ("Quiet one", "Bug investigation", "Site Architect", "Night watch"):
+        line, = [line for line in said if line.startswith(f'Orca bot "{bot}": ')]
+        assert line.endswith(f'· not in 3 Agents · fix: tell an agent "add the {bot} bot as an agent", or add it in 3 Agents'), line
+    assert sum(line.startswith("Orca pi in /work/app: ") for line in said) == 1, said
+    asked = sorted((home / "asked.log").read_text().splitlines())
+    assert asked == ["bot list --json", "worktree ps --json"], asked
+    print(f"ok: no agent: Orca's terminals and 4 bots are listed ({len(said)} lines), each list asked for once")
+    shim = home / ".config/orca/linux-orca-cli-shim/orca"
+    shim.write_text("#!/bin/sh\nexit 1\n")
+    said = orca()
+    assert said == ["Orca: its terminals and bots couldn't be listed: it gave no usable answer"], said
+    print("ok:", said[0])
+    shim.unlink()
+    (home / "bin/orca").write_text(f"#!/bin/sh\ntouch {home}/screen-reader\n")  # GNOME's has the same name
+    (home / "bin/orca").chmod(0o755)
+    assert orca() == [] and not (home / "screen-reader").exists()
+    print("ok: without Orca IDE no line, and the screen reader isn't started")
+
+
 def main():
     if sys.argv[1:2] == ["--keep"]:
         print(make(Path(sys.argv[2]).resolve()))
@@ -229,6 +260,7 @@ def main():
         print("ok: without --all Orca isn't asked")
         (home / ".config/orca/linux-orca-cli-shim/orca").write_text("#!/bin/sh\nexit 1\n")
         check(lines(tool, "--all"), own="its app gave no answer: Orca", night="its app gave no answer: Orca")
+        nobody(Path(folder) / "nobody")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ use crate::session::agents::{
 };
 use crate::session::lights::Lights;
 use crate::status::{self, AgentState, OrcaSession, TOOLS, Tool};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,16 +116,17 @@ pub struct Here<'a> {
     /// [`there`].
     there: There<'a>,
 }
+fn installed(program: &str) -> bool {
+    match program {
+        // GNOME's screen reader has Orca IDE's name. A test finds no program of the user's.
+        "orca" if !cfg!(any(test, feature = "fakes")) => crate::actions::orca_program().is_ok(),
+        name => crate::installed(name).is_some(),
+    }
+}
 impl<'a> Here<'a> {
     fn of_this_computer(tmux: Tmux<'a>) -> Self {
         Self {
-            installed: &|name| match name {
-                // GNOME's screen reader has Orca IDE's name. A test finds no program of the user's.
-                "orca" if !cfg!(any(test, feature = "fakes")) => {
-                    crate::actions::orca_program().is_ok()
-                }
-                name => crate::installed(name).is_some(),
-            },
+            installed: &installed,
             hooks: &|tool| match tool.program {
                 // Nor reads the user's hooks.
                 "codex" if cfg!(any(test, feature = "fakes")) => "a status hooks: missing".into(),
@@ -218,9 +221,35 @@ impl Seen {
             let who = format!("Agent {} ({}): {state}{orca}", agent.name, agent.runs());
             lines.push(line(who, self.cause(agent, row, &mut here)));
         }
-        let beside = self.unlisted().into_iter();
-        lines.extend(beside.map(|what| line(what, (Cause::Unlisted, String::new()))));
+        lines.extend(self.unlisted());
         lines
+    }
+    /// v9 ticket 193: fills in what no agent made [`Seen::look`] ask Orca for. A line, when Orca
+    /// gave no usable answer and no agent's own line says so.
+    fn whole_orca(&mut self, orca: &dyn Fn(&[&str]) -> Option<String>) -> Option<String> {
+        let ps = orca(&["worktree", "ps", "--json"]);
+        if self.live.is_none() {
+            self.live = ps.as_deref().and_then(status::orca_live_sessions);
+        }
+        if self.bots.is_none() && ps.is_some() {
+            self.bots = orca(&["bot", "list", "--json"])
+                .and_then(|list| crate::bots::read(&list, ps.as_deref()));
+        }
+        let (live, bots) = (self.live.is_none(), self.bots.is_none());
+        let told = self.config.agents.iter().any(|agent| {
+            let host = agent.host.backend();
+            host.workspaces && live || host.bots && bots
+        });
+        let what = match (live, bots) {
+            _ if told => return None,
+            (false, false) => return None,
+            (true, true) => "terminals and bots",
+            (true, false) => "terminals",
+            (false, true) => "bots",
+        };
+        Some(format!(
+            "Orca: its {what} couldn't be listed: it gave no usable answer"
+        ))
     }
     /// The session's states are older than `agent`'s settings, or than what Orca said since.
     // ponytail: what herdr, Rex or T3 Code said since isn't compared; the next refresh, within
@@ -401,7 +430,7 @@ impl Seen {
             _ => (Cause::Fine, String::new()),
         }
     }
-    /// Orca's live terminals and bots that no agent stands for.
+    /// A line for each of Orca's live terminals and bots that no agent stands for.
     fn unlisted(&self) -> Vec<String> {
         let taken = |live: &OrcaSession| {
             self.config.agents.iter().any(|agent| {
@@ -420,7 +449,8 @@ impl Seen {
         let mut found = live
             .map(|live| {
                 let state = live.state.label();
-                format!("Orca {} in {}: {state}", live.kind, live.workspace)
+                let why = cause_and_fix((Cause::Unlisted, String::new()));
+                format!("Orca {} in {}: {state} · {why}", live.kind, live.workspace)
             })
             .collect::<Vec<_>>();
         let known = |id: &str| {
@@ -430,7 +460,16 @@ impl Seen {
         let bots = (self.bots.iter().flat_map(|bots| &bots.all)).filter(|bot| !known(&bot.id));
         found.extend(bots.map(|bot| {
             let name = status::one_line(&bot.name);
-            format!("Orca bot \"{name}\": {}", bot.report.state.label())
+            let how = match bot.home {
+                Some(_) => format!(
+                    " · fix: tell an agent \"add the {name} bot as an agent\", or add it in 3 Agents"
+                ),
+                // As Add agent leaves it out.
+                None => ": it can't be added: it is on another computer, or has no name of its own"
+                    .to_owned(),
+            };
+            let (state, words) = (bot.report.state.label(), Cause::Unlisted.words());
+            format!("Orca bot \"{name}\": {state} · {words}{how}")
         }));
         found
     }
@@ -465,14 +504,23 @@ fn there(agent: &Agent, tmux: Tmux) -> Option<bool> {
 pub fn lines(config: Config) -> Vec<String> {
     lines_by(config, &orca_json, &mut crate::actions::tmux_status)
 }
-/// [`lines`], asking through `orca` and `tmux`.
+/// [`lines`], asking through `orca` (each question once) and `tmux`.
 pub fn lines_by(
     config: Config,
     orca: &dyn Fn(&[&str]) -> Option<String>,
     tmux: Tmux,
 ) -> Vec<String> {
-    let seen = Seen::look(config, orca, &mut *tmux);
-    seen.why(Here::of_this_computer(tmux))
+    let answers = RefCell::new(BTreeMap::new());
+    let orca = |args: &[&str]| {
+        let mut answers = answers.borrow_mut();
+        let answer = answers.entry(args.join(" "));
+        answer.or_insert_with(|| orca(args)).clone()
+    };
+    let mut seen = Seen::look(config, &orca, &mut *tmux);
+    let unsaid = installed("orca").then(|| seen.whole_orca(&orca)).flatten();
+    let mut lines = seen.why(Here::of_this_computer(tmux));
+    lines.extend(unsaid);
+    lines
 }
 
 #[cfg(test)]
@@ -640,7 +688,9 @@ mod tests {
         let old = names(&lines, "Agent old ", Cause::Deleted);
         assert!(old.contains("Orca: no bot with its ID"), "{old}");
         names(&lines, "Agent bug ", Cause::Unknown);
-        names(&lines, "Orca bot \"Site Architect\"", Cause::Unlisted);
+        assert!(lines.iter().any(|line| line.ends_with(
+            "Orca bot \"Site Architect\": FINISHED · not in 3 Agents · fix: tell an agent \"add the Site Architect bot as an agent\", or add it in 3 Agents"
+        )), "{lines:#?}");
         // An ID Orca gives no usable word of is no deleted bot.
         orca["list"]["result"]["bots"][0]["id"] = "--all".into();
         names(
@@ -746,6 +796,67 @@ mod tests {
             let lines = told(vec![agent], &Value::Null, INSTALLED, Some(&[]));
             names(&lines, "Agent why-turns ", cause);
         }
+    }
+    /// v9 ticket 193: also while no agent is Orca's; each question once, and only of Orca IDE.
+    #[test]
+    fn orcas_terminals_and_bots_are_listed_whoever_the_agents_are() {
+        let asked = RefCell::new(Vec::new());
+        let lines = |agents: Vec<Agent>, orca: &Value| {
+            asked.borrow_mut().clear();
+            let config = Config {
+                agents,
+                ..Config::default()
+            };
+            let answer = |args: &[&str]| {
+                asked.borrow_mut().push(args[0].to_owned());
+                let reply = &orca[if args[0] == "bot" { "list" } else { "ps" }];
+                (!reply.is_null()).then(|| reply.to_string())
+            };
+            lines_by(config, &answer, &mut |_| Err("no tmux".into()))
+        };
+        let own = || agent("own", "claude", Host::Orca);
+        let bot = || of("b-idle", agent("quiet", "claude", Host::OrcaBot));
+        let bots = |lines: &[String]| lines.iter().filter(|l| l.starts_with("Orca bot ")).count();
+        let orca = recorded();
+        assert!(lines(vec![], &orca).is_empty() && asked.borrow().is_empty());
+
+        let _there = crate::FakeInstalled::set(&["orca"]);
+        for (agents, terminals, listed) in [
+            (vec![], 1, 4),
+            (vec![own()], 0, 4),
+            (vec![bot()], 1, 3),
+            (vec![own(), bot()], 0, 3),
+        ] {
+            let said = lines(agents, &orca);
+            assert_eq!(bots(&said), listed, "{said:#?}");
+            let own = said
+                .iter()
+                .filter(|l| l.starts_with("Orca claude "))
+                .count();
+            assert_eq!(own, terminals, "{said:#?}");
+            let mut asked = asked.borrow().clone();
+            asked.sort();
+            assert_eq!(asked, ["bot", "worktree"]);
+        }
+        let mut far = recorded();
+        far["list"]["result"]["bots"][0]["name"] = "Far one".into();
+        let said = lines(vec![], &far);
+        let line = said.iter().find(|l| l.contains("Far one")).unwrap();
+        assert!(
+            line.contains("it can't be added") && !line.contains("fix: "),
+            "{line}"
+        );
+        let silent = "Orca: its terminals and bots couldn't be listed: it gave no usable answer";
+        assert_eq!(lines(vec![], &Value::Null), [silent]);
+        let said = lines(vec![own()], &Value::Null);
+        assert_eq!(said.len(), 1, "its own line says it: {said:#?}");
+        let mut half = recorded();
+        half["list"] = Value::Null;
+        let said = lines(vec![own()], &half);
+        assert!(
+            said[1].starts_with("Orca: its bots couldn't be listed"),
+            "{said:#?}"
+        );
     }
     #[test]
     fn hooks_that_are_out_of_date_still_report() {
