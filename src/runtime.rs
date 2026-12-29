@@ -1094,32 +1094,32 @@ fn checklist(
         };
         out.push(row(mark, "Password-free switch", helper.into()));
     }
-    // v9 ticket 186: one row for the selected app, whichever it is. Wispr Flow is ready when its
-    // health line says so, in that line's words; clashes stay in doctor --all.
+    // v9 ticket 186: one row for the selected app, whichever it is. Wispr Flow (its health line
+    // comes only while it is selected) is green when that line says it is ready.
     let dictation = first("Dictation app");
-    let selected =
-        (crate::mappings::Dictation::ALL.iter()).find(|app| dictation.starts_with(app.name()));
-    if let Some(app) = selected {
+    if !dictation.is_empty() {
         let running = dictation.ends_with("(running)");
-        // "<launcher> · <state>", or the state alone when Flow has no launcher.
-        let flow = (lines.iter().find_map(|l| l.strip_prefix("Wispr Flow: ")))
-            .filter(|_| app.repairable())
-            .map(|state| state.rsplit_once(" · ").map_or(state, |(_, state)| state));
-        let blocks = |state: &str| crate::flow::blocks(&format!("Wispr Flow: {state}"));
-        let (mark, detail) = match flow {
-            Some(state) if running && !blocks(state) => {
-                let short = state.trim_start_matches("running; ");
-                let short = short.trim_end_matches("; test your Flow shortcut in an editor");
-                ("🟢", format!("{dictation} · {short}"))
-            }
-            // Its repair, as the health line gives it.
-            Some(state) => {
-                let fix = state.split_once("; ").map_or(state, |(_, fix)| fix);
-                ("🟡", format!("{dictation} · {fix}"))
-            }
-            None if running => ("🟢", dictation.to_owned()),
-            None if dictation.contains("unavailable:") => ("🔴", dictation.to_owned()),
-            None => ("🟡", dictation.to_owned()),
+        let said = |prefix: &str| lines.iter().find(|l| l.starts_with(prefix));
+        let (mark, detail) = if let Some(line) = said("Wispr Flow: ") {
+            let health = line.trim_start_matches("Wispr Flow: ");
+            // "<launcher> · <state>", or the state alone when Flow has no launcher.
+            let (launcher, state) = health.rsplit_once(" · ").unwrap_or(("/", health));
+            let deaf = said("Flow: ").map(|note| note.trim_start_matches("Flow: "));
+            // In the launcher's place: why no launcher opens the running Flow, and what to do.
+            let warning = Some(launcher).filter(|l| !l.starts_with('/')).or(deaf);
+            let green = running && warning.is_none() && !crate::flow::blocks(line);
+            // The rest is said whole: what failed, then its repair.
+            let state = (state.strip_prefix("not running; ").unwrap_or(state))
+                .trim_start_matches("running; ")
+                .trim_end_matches("; test your Flow shortcut in an editor");
+            let mark = if green { "🟢" } else { "🟡" };
+            (mark, format!("{dictation} · {}", warning.unwrap_or(state)))
+        } else if running {
+            ("🟢", dictation.to_owned())
+        } else if dictation.contains("unavailable:") {
+            ("🔴", dictation.to_owned())
+        } else {
+            ("🟡", dictation.to_owned())
         };
         out.push(row(mark, "Dictation app", detail));
     }
@@ -1971,6 +1971,35 @@ mod tests {
                 "Wispr Flow (running) · keyboard helper absent; select Start or repair Wispr Flow"
             )]
         );
+        // What failed is kept beside its repair, and a warning is never shown green.
+        let failed = "launcher probe failed: ai.wispr.Flow.desktop: Permission denied; check the installed desktop launcher and retry";
+        let stale =
+            "stale Flow helper is running without the app; log out and in (or end it), then retry";
+        let refused = "no visible launcher opens the running Wispr Flow (/opt/flow), so a repair could switch it for another; quit it and open the one you want";
+        let ready = format!("running; {}", crate::flow::READY_AS_IS);
+        let deaf = "Flow can't hear VibeConsole's keyboard (the login service, after: reconnect); select Start or repair Wispr Flow";
+        let wispr = |state: &str| format!("Wispr Flow: {state}");
+        for (health, note, detail) in [
+            (wispr(failed), None, failed),
+            (wispr(&format!("/a.desktop · {stale}")), None, stale),
+            (wispr(&format!("{refused} · {ready}")), None, refused),
+            (
+                wispr(&format!(
+                    "{refused} · running; keyboard helper absent; select Start or repair Wispr Flow"
+                )),
+                None,
+                refused,
+            ),
+            (wispr(&format!("/a.desktop · {ready}")), Some(deaf), deaf),
+        ] {
+            let note = note.map(|note| format!("Flow: {note}"));
+            let app = "Dictation app: Wispr Flow (running)".to_owned();
+            let shown = rows(&note.into_iter().chain([app, health]).collect::<Vec<_>>());
+            assert_eq!(
+                dictation(&shown),
+                [row("🟡", &format!("Wispr Flow (running) · {detail}"))]
+            );
+        }
         // A shortcut clash stays a Problem row of its own; the Dictation row names none.
         let mut clash = flow(
             "Wispr Flow (running)",
