@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PUBLISHED = "214c20b"  # the commit the live page was built from (v9 ticket 196)
+PUBLISHED = "97bed7d"  # the commit the live page was built from (v9 ticket 196)
 NODE = re.compile(r'^( *)n\d+\["`(.*)`"\]$')
 
 
