@@ -2697,7 +2697,7 @@ pub struct Tool {
     pub name: &'static str,
     pub program: &'static str,
     /// The variable naming its settings folder, and the folder under HOME without it.
-    folder_variable: &'static str,
+    pub(crate) folder_variable: &'static str,
     pub folder: &'static str,
     pub file: &'static str,
     events: &'static Events,
@@ -2801,6 +2801,10 @@ impl Tool {
     }
     /// Ticket 15: the user settings file it reads hooks from.
     pub fn hooks_file(self) -> Result<PathBuf> {
+        Ok(self.home()?.join(self.file))
+    }
+    /// Its own folder on this computer.
+    pub fn home(self) -> Result<PathBuf> {
         let dir = match std::env::var_os(self.folder_variable).filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
             None => {
@@ -2812,7 +2816,7 @@ impl Tool {
                 }
             }
         };
-        Ok(dir.join(self.file))
+        Ok(dir)
     }
     /// v9 tickets 25 and 174: whether anything of VibeConsole's is there for Remove to take away.
     pub fn removable(self) -> bool {

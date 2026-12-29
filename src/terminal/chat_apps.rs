@@ -59,7 +59,7 @@ fn codex_home(_ui: &impl Ui) -> Option<PathBuf> {
     #[cfg(test)]
     return Some(_ui.lookup_env().1?.join(".codex"));
     #[cfg(not(test))]
-    Some(crate::status::TOOLS[1].hooks_file().ok()?.parent()?.into())
+    crate::status::TOOLS[1].home().ok()
 }
 /// v9 ticket 170: a chat saved on this computer, picked by its name; the last row pastes one.
 fn chat(ui: &mut impl Ui, saved: Option<&Action>) -> Result<Option<Action>> {

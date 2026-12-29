@@ -305,8 +305,12 @@ fn shown(
 }
 /// The agent's last reply, asked now. None: it hasn't replied to the last prompt.
 pub fn read(agent: &str) -> Result<Option<String>> {
+    Ok(read_thread(agent)?.reply)
+}
+/// Its thread with that reply, asked now.
+pub fn read_thread(agent: &str) -> Result<Thread> {
     let id = saved_thread(agent).ok_or(NO_THREAD)?;
-    Ok(shown(&id, "1", &mut |args| run(args, SHOW_LIMIT, &|| false))?.reply)
+    shown(&id, "1", &mut |args| run(args, SHOW_LIMIT, &|| false))
 }
 /// Asked now: whether its thread waits on a question or a permission.
 pub fn asks(agent: &str) -> bool {

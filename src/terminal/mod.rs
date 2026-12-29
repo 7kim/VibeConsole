@@ -2238,8 +2238,8 @@ impl Terminal {
             agents: Agents::default(),
             #[cfg(not(test))]
             agents: Agents {
-                codex_sessions: (crate::status::TOOLS[1].hooks_file().ok())
-                    .and_then(|file| Some(file.parent()?.join("sessions"))),
+                codex_sessions: (crate::status::TOOLS[1].home().ok())
+                    .map(|home| home.join("sessions")),
                 ask_processes: true,
                 ..Agents::default()
             },

@@ -182,10 +182,14 @@ pub(crate) fn codex_days(sessions: &Path) -> impl Iterator<Item = PathBuf> {
 /// (`<CODEX_HOME>/sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`): its start day's
 /// folder first (ticket 60), then newest day first.
 pub fn codex_file(sessions: &Path, id: &str) -> Option<PathBuf> {
+    codex_file_as(sessions, id, "jsonl")
+}
+/// The same, with another ending: Codex compresses older ones to `jsonl.zst`.
+pub(crate) fn codex_file_as(sessions: &Path, id: &str, ending: &str) -> Option<PathBuf> {
     if !valid_id(id) {
         return None;
     }
-    let end = format!("-{id}.jsonl");
+    let end = format!("-{id}.{ending}");
     let started = (start_days(id).into_iter().flatten()).map(|day| sessions.join(day));
     // Review: else only the newest 31 day folders (a rollout is filed under its start day).
     // ponytail: an ID with no start time in it shows no numbers past those 31.
@@ -328,11 +332,11 @@ pub fn read_codex(path: &Path, cache: &mut CodexRead) -> std::io::Result<()> {
     Ok(()) // the rest waits for the next refresh
 }
 
-/// v9 ticket 03 review: the Codex home a running Codex process uses: its `CODEX_HOME`, else
-/// `~/.codex` (`home`). A second account usually runs under its own.
-pub fn codex_home_of(pid: u32, home: &Path) -> PathBuf {
+/// v9 ticket 03 review: the settings folder process `pid` runs with: the one `variable` (Codex's
+/// `CODEX_HOME`) names there, else `home`. A second account usually runs under its own.
+pub(crate) fn home_of(pid: u32, variable: &str, home: &Path) -> PathBuf {
     (crate::system::process::environment(pid).iter())
-        .find_map(|var| var.strip_prefix(b"CODEX_HOME="))
+        .find_map(|var| var.strip_prefix(variable.as_bytes())?.strip_prefix(b"="))
         .filter(|dir| dir.first() == Some(&b'/'))
         .and_then(|dir| std::str::from_utf8(dir).ok())
         .map_or_else(|| home.to_owned(), PathBuf::from)

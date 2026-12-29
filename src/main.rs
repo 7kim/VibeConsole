@@ -163,7 +163,7 @@ fn help(color: bool) -> String {
                 ),
                 (
                     "catch-up",
-                    "[--today]  What finished, failed and waits on you since the last catch-up, or today, with each agent's last reply from Orca (none is saved)".into(),
+                    "[--today]  What finished, failed and waits on you since the last catch-up, or today, with each agent's last reply (none is saved)".into(),
                 ),
             ],
         ),

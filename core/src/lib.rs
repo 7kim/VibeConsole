@@ -19,6 +19,7 @@ pub mod gamepad;
 pub mod herdr;
 pub mod key;
 pub mod keyboard;
+pub mod last_reply;
 pub mod listen_probe;
 pub mod mappings;
 pub mod midi;

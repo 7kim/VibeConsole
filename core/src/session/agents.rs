@@ -812,7 +812,9 @@ impl Agents {
                 let sessions = match crate::status::session_pid_in(dir, id)
                     .filter(|pid| *pid > 0 && self.ask_processes)
                 {
-                    Some(pid) => numbers::codex_home_of(pid, sessions.parent()?).join("sessions"),
+                    Some(pid) => {
+                        numbers::home_of(pid, "CODEX_HOME", sessions.parent()?).join("sessions")
+                    }
                     None => sessions,
                 };
                 let Some(file) = numbers::codex_file(&sessions, id) else {

@@ -10,7 +10,11 @@ const WAITS: &str = "wn-asks";
 const DONE: &str = "wn-done";
 /// A terminal session with one agent that asks and one that finished, and a pad for the page.
 fn session(name: &str) -> (PathBuf, Terminal, Control) {
-    let (dir, mut ui) = with_agents(name, &[(DONE, Lives::Tmux), (WAITS, Lives::Tmux)]);
+    session_of(name, [DONE, WAITS])
+}
+/// With agents of its own: a test that changes a state would change it for those beside it.
+fn session_of(name: &str, [done, waits]: [&str; 2]) -> (PathBuf, Terminal, Control) {
+    let (dir, mut ui) = with_agents(name, &[(done, Lives::Tmux), (waits, Lives::Tmux)]);
     let pad = Control::from_note(10, 36).unwrap();
     let path = dir.join("mappings.tsv");
     let mut config = mappings::load_config(&path).unwrap();
@@ -27,8 +31,8 @@ fn session(name: &str) -> (PathBuf, Terminal, Control) {
     ui.modes.fire();
     ui.terminal_run = true;
     ui.at_menu = true;
-    crate::status::write(DONE, AgentState::Finished).unwrap();
-    crate::status::write(WAITS, AgentState::NeedsDecision).unwrap();
+    crate::status::write(done, AgentState::Finished).unwrap();
+    crate::status::write(waits, AgentState::NeedsDecision).unwrap();
     ui.refresh_agent_states();
     (dir, ui, pad)
 }
@@ -231,7 +235,8 @@ fn find_and_the_row_in_3_agents_open_it_too() {
 
 #[test]
 fn the_cursor_stays_on_its_agent_when_the_order_changes() {
-    let (dir, mut ui, _) = session("wn-cursor");
+    let [done, waits] = ["wn-moves-up", "wn-answered"];
+    let (dir, mut ui, _) = session_of("wn-cursor", [done, waits]);
     ui.read_view(None);
     ui.what_needs_me();
     ui.follow_needs();
@@ -247,16 +252,16 @@ fn the_cursor_stays_on_its_agent_when_the_order_changes() {
     ui.menu = (0..9)
         .find(|at| {
             ui.menu = *at;
-            on(&ui) == DONE
+            on(&ui) == done
         })
         .unwrap();
     let before = ui.menu;
     // The first one is answered: the finished one moves up.
-    crate::status::write(WAITS, AgentState::Thinking).unwrap();
+    crate::status::write(waits, AgentState::Thinking).unwrap();
     ui.refresh_agent_states();
     ui.what_needs_me();
     ui.follow_needs();
-    assert_eq!(on(&ui), DONE);
+    assert_eq!(on(&ui), done);
     assert_ne!(ui.menu, before);
     std::fs::remove_dir_all(dir).unwrap();
 }
