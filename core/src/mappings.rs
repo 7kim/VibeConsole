@@ -1824,8 +1824,9 @@ pub fn rename_step_sequence(config: &mut Config, old: &str, new: &str) -> Result
     }
     Ok(())
 }
-/// v7.9 ticket 128: every next-prompt: step naming saved prompt sequence `old` names `new`.
-pub fn rename_next_prompt_steps(config: &mut Config, old: &str, new: &str) {
+/// v7.9 ticket 128: every next-prompt: step naming saved prompt sequence `old` names `new`, and
+/// so does its star.
+pub fn rename_sequence_steps_and_star(config: &mut Config, old: &str, new: &str) {
     for (_, steps) in step_lists(config, |m| m.name(None)) {
         for step in steps.iter_mut() {
             if matches!(step, crate::actions::Step::NextPrompt(n) if n == old) {
@@ -1833,6 +1834,8 @@ pub fn rename_next_prompt_steps(config: &mut Config, old: &str, new: &str) {
             }
         }
     }
+    let star = |name: &str| format!("action:prompt-sequence:Saved: {name}");
+    config.rename_star(&star(old), &star(new));
 }
 impl Config {
     /// v9 ticket 10: saved prompt `from` is called `to` wherever the config names it: every
@@ -1863,9 +1866,15 @@ impl Config {
         }
         let star = |name: &str| format!("action:prompt:{name}");
         self.favourites.retain(|key| *key != star(to));
-        for key in &mut self.favourites {
-            if *key == star(from) {
-                *key = star(to);
+        self.rename_star(&star(from), &star(to));
+    }
+    /// Star `from` becomes `to`, in its place. A `to` left by something removed goes: two alike
+    /// can't be saved.
+    pub fn rename_star(&mut self, from: &str, to: &str) {
+        if from != to && self.favourites.iter().any(|key| key == from) {
+            self.favourites.retain(|key| key != to);
+            for key in self.favourites.iter_mut().filter(|key| *key == from) {
+                *key = to.into();
             }
         }
     }
@@ -1889,6 +1898,10 @@ impl Config {
             }
         };
         let herdr = (self.agents.iter()).any(|a| a.name == from && a.host.backend().named);
+        if herdr {
+            let star = |name: &str| format!("action:herdr:{name}");
+            self.rename_star(&star(from), &star(to));
+        }
         for agent in self.agents.iter_mut().filter(|a| a.name == from) {
             agent.name = to.into();
         }

@@ -18743,8 +18743,8 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     .iter_mut()
                     .flat_map(|p| p.mappings.iter_mut())
                     .for_each(rename);
-                // v7.9 ticket 128: and the next-prompt: steps that name it.
-                mappings::rename_next_prompt_steps(&mut config, &name, &new);
+                // v7.9 ticket 128: and the next-prompt: steps that name it, and its star.
+                mappings::rename_sequence_steps_and_star(&mut config, &name, &new);
                 mappings::save_config(path, &config)
             }
             Some(2) => {

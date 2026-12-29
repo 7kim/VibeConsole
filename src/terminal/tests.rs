@@ -19560,7 +19560,7 @@ fn two_pads_share_a_saved_sequence_and_an_edit_reaches_both() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// v7 ticket 116: a rename follows every pad using the saved sequence.
+/// v7 ticket 116: a rename follows every pad using the saved sequence, and its star.
 #[test]
 fn a_saved_sequence_rename_follows_its_pads() {
     use crate::actions::{Action, Target};
@@ -19585,6 +19585,12 @@ fn a_saved_sequence_rename_follows_its_pads() {
             )
             .unwrap(),
         ],
+        // The last one was left by a deleted sequence of the new name.
+        favourites: strings(&[
+            "action:prompt-sequence:Saved: notes",
+            "action:prompt:notes",
+            "action:prompt-sequence:Saved: daily",
+        ]),
         ..mappings::Config::default()
     };
     mappings::save_config(&path, &config).unwrap();
@@ -19604,6 +19610,10 @@ fn a_saved_sequence_rename_follows_its_pads() {
     assert_eq!(
         saved.mappings[0].action,
         Action::SavedSequence("daily".into())
+    );
+    assert_eq!(
+        saved.favourites,
+        ["action:prompt-sequence:Saved: daily", "action:prompt:notes"]
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -198,13 +198,7 @@ impl Config {
     /// ticket 104: so does one that opens an Orca agent or bot by name.
     pub fn rename_jumps(&mut self, from: &str, to: &str) {
         let star = |name: &str| format!("action:rex:{name}");
-        if from != to && self.favourites.contains(&star(from)) {
-            // One left by a removed agent of that name: two alike can't be saved.
-            self.favourites.retain(|key| *key != star(to));
-            for key in self.favourites.iter_mut().filter(|key| **key == star(from)) {
-                *key = star(to);
-            }
-        }
+        self.rename_star(&star(from), &star(to));
         for name in self.actions_mut().flat_map(|a| a.rex_jumps_mut()) {
             if name == from {
                 *name = to.into();
