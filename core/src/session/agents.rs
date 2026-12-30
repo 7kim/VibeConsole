@@ -70,8 +70,8 @@ pub struct Agents {
     pub codex_missing: BTreeMap<String, Instant>,
     /// v9 ticket 03: `<CODEX_HOME>/sessions` (tests set their own; none by default).
     pub codex_sessions: Option<PathBuf>,
-    /// v9 ticket 03: each folder row's busy sessions (hook session ID, program).
-    pub folder_ids: BTreeMap<String, Vec<(String, &'static str)>>,
+    /// v9 ticket 03: each folder row's busy sessions.
+    pub folder_ids: BTreeMap<String, Vec<crate::status::FolderSession>>,
     /// v9 ticket 152: who said each folder row's state, when that can be told.
     pub folder_said: BTreeMap<String, Said>,
     /// Each folder row's agents, by where they run.
@@ -766,7 +766,7 @@ impl Agents {
         }
         for (folder, ids) in &self.folder_ids {
             let id = match &ids[..] {
-                [(id, kind)] if !id.is_empty() => Some((id.clone(), *kind == "codex")),
+                [(id, kind, _)] if !id.is_empty() => Some((id.clone(), *kind == "codex")),
                 _ => None,
             };
             rows.push((folder.clone(), id, false));
@@ -945,7 +945,7 @@ impl Agents {
             .collect::<Vec<_>>();
         for folder in folders {
             let ids = self.folder_ids.get(&folder).into_iter().flatten();
-            let age = (ids.filter_map(|(id, _)| crate::status::session_said(id)))
+            let age = (ids.filter_map(|(id, ..)| crate::status::session_said(id)))
                 .map(|(_, age)| age)
                 .min();
             if let Some(age) = age {

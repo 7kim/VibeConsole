@@ -1539,21 +1539,23 @@ pub fn source_kinds(
         })
         .collect()
 }
-/// v9 ticket 03: each `source_states` entry's busy sessions: (hook session ID, program).
+/// A folder row's busy session: its hook session ID, program and state.
+pub type FolderSession = (String, &'static str, AgentState);
+/// v9 ticket 03: each `source_states` entry's busy sessions.
 /// Review: every one counts, "" for a session other apps report, so one row standing for
 /// several is never taken for one.
 pub fn source_ids(
     sessions: &[Session],
     folders: &[(String, i8)],
     other: Option<i8>,
-) -> Vec<(String, Vec<(String, &'static str)>)> {
+) -> Vec<(String, Vec<FolderSession>)> {
     source_states(sessions, folders, other)
         .into_iter()
         .map(|(name, _, _)| {
             let ids = (sessions.iter())
                 .filter(|s| s.state != AgentState::Idle)
                 .filter(|s| source_of(&s.cwd, folders, other).as_deref() == Some(name.as_str()))
-                .map(|s| (s.id.clone(), s.kind))
+                .map(|s| (s.id.clone(), s.kind, s.state))
                 .collect();
             (name, ids)
         })
