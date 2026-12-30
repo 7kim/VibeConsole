@@ -86,6 +86,45 @@ pub(super) fn remove(ui: &mut impl Ui, path: &Path, name: &str, sent: &str) -> R
         Err(error) => not_saved(ui, &error),
     }
 }
+/// v9 ticket 105: agent `old` becomes `new`; whatever names it, or goes to its tmux window, follows
+/// in the same save.
+pub(super) fn follow(config: &mut mappings::Config, old: &mappings::Agent, new: &mappings::Agent) {
+    if old.name != new.name {
+        config.rename_agent(&old.name, &new.name);
+    }
+    if old.host.backend().windows && new.host.backend().windows {
+        config.rename_window(&old.window, &new.window);
+    }
+}
+/// Agent `old`, saved, now lives in `host`: if it left tmux, names what still goes to its window,
+/// which no agent has now.
+pub(super) fn left_in_tmux(
+    ui: &mut impl Ui,
+    path: &Path,
+    old: &mappings::Agent,
+    host: mappings::Host,
+) -> Result<()> {
+    use crate::actions::Action;
+    if !old.host.backend().windows || host.backend().windows {
+        return Ok(());
+    }
+    let window = &old.window;
+    let config = mappings::load_config(path)?;
+    let goes = |action: &Action| matches!(action, Action::TmuxJump(to) if to == window);
+    let mut uses = mappings::uses_of(&config, ui.program().as_ref(), &goes);
+    if config.favourites.contains(&format!("action:tmux:{window}")) {
+        uses.push("Favourites: its star".into());
+    }
+    if uses.is_empty() {
+        return Ok(());
+    }
+    let title = format!(
+        "Saved, but no agent has the tmux window {window} now. These still go to it, so change or clear them:\n- {}",
+        uses.join("\n- ")
+    );
+    let back = strings(&["Back"]);
+    question_listing(ui, &title, "See every use", &uses, uses.len(), &back).map(|_| ())
+}
 /// 0 AI: one sentence, turned into one change by the default agent; VibeConsole checks and shows it.
 pub(super) fn ask_agent_change(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let title = "Add an Orca bot as an agent, or rename or remove an agent. Say what you want:";

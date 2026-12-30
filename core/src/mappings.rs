@@ -1924,6 +1924,18 @@ impl Config {
             own_steps(steps);
         }
     }
+    /// Whatever goes to tmux window `from` goes to `to`: every control and step, and its star.
+    pub fn rename_window(&mut self, from: &str, to: &str) {
+        use crate::actions::Action;
+        let star = |window: &str| format!("action:tmux:{window}");
+        self.rename_star(&star(from), &star(to));
+        for action in self.actions_mut() {
+            action.each_mut(&mut |action| match action {
+                Action::TmuxJump(window) if window == from => *window = to.into(),
+                _ => {}
+            });
+        }
+    }
     /// v9 ticket 105: every control and saved sequence that names an agent there isn't, and which.
     pub fn missing_agents(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();

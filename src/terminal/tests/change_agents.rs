@@ -1,7 +1,7 @@
 //! v9 ticket 105: add, rename or remove an agent by asking, on the screens.
 
 use super::*;
-use crate::actions::{Action, Target};
+use crate::actions::{Action, Step, Target};
 use Key::*;
 
 fn prompt(to: &str) -> Action {
@@ -103,6 +103,110 @@ fn renaming_a_herdr_agent_takes_its_star_along() {
         ui.screens.join("\n----\n")
     );
     assert_eq!(config.favourites, ["action:herdr:api2", "action:herdr:web"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// `api` in tmux with Go to in a pad, a pad's steps, a profile and a saved sequence, and starred.
+fn go_to_setup(name: &str) -> (PathBuf, PathBuf) {
+    let (dir, path) = setup(name);
+    let mut config = mappings::load_config(&path).unwrap();
+    let go = |to: &str| Action::TmuxJump(to.into());
+    let on = |note, action| {
+        let pad = Control::from_note(10, note).unwrap();
+        Mapping::new_action(pad, mappings::Input::Pad, action).unwrap()
+    };
+    let steps = vec![Step::Do(go("api")), Step::Do(prompt("api"))];
+    config.mappings.extend([
+        on(37, go("api")),
+        on(38, go("web")),
+        on(39, Action::Sequence(steps.clone())),
+    ]);
+    config.profiles = vec![mappings::Profile {
+        name: "Edit".into(),
+        apps: vec!["a.desktop".into()],
+        mappings: vec![on(37, go("api"))],
+    }];
+    config.step_sequences = vec![("start".into(), steps)];
+    config.favourites = strings(&["action:tmux:api", "action:tmux:web"]);
+    mappings::save_config(&path, &config).unwrap();
+    (dir, path)
+}
+/// Name, tmux, launch, window, folder, octave: whatever goes to the window goes to the new one.
+#[test]
+fn editing_a_tmux_agents_window_takes_its_go_to_pads_and_star_along() {
+    // With its name, and the window alone.
+    for (named, name) in [(&[Character(b'2')][..], "api2"), (&[], "api")] {
+        let (dir, path) = go_to_setup("agent-edit-window");
+        let mut ui = Script {
+            keys: [
+                &[Enter],
+                named,
+                &[Enter, Enter, Enter, Character(b'2')],
+                &[Enter; 3],
+            ]
+            .concat()
+            .into(),
+            ..Default::default()
+        };
+        agent_choice(&mut ui, &path, 0).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        let config = mappings::load_config(&path).unwrap();
+        assert_eq!(
+            (&*config.agents[0].name, &*config.agents[0].window),
+            (name, "api2"),
+            "{screens}"
+        );
+        let go = |to: &str| Action::TmuxJump(to.into());
+        let steps = vec![Step::Do(go("api2")), Step::Do(prompt(name))];
+        assert_eq!(
+            saved(&path).1,
+            [
+                prompt(name),
+                go("api2"),
+                go("web"),
+                Action::Sequence(steps.clone())
+            ]
+        );
+        assert_eq!(config.profiles[0].mappings[0].action, go("api2"));
+        assert_eq!(config.step_sequences, [("start".into(), steps)]);
+        assert_eq!(config.favourites, ["action:tmux:api2", "action:tmux:web"]);
+        assert!(!screens.contains("no agent has"), "{screens}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+/// Its Go to pads can't follow it out of tmux: they stay as they are, and are named.
+#[test]
+fn moving_a_tmux_agent_to_rex_names_the_go_to_pads_it_leaves() {
+    let hosts = mappings::Host::ALL;
+    let rex = hosts.iter().position(|h| vibeconsole_core::rex::is(*h));
+    let keys = [
+        vec![Enter, Enter],
+        vec![Down; rex.unwrap()],
+        vec![Enter; 5], // Rex, launch, folder, octave, Back
+    ];
+    let (dir, path) = go_to_setup("agent-tmux-to-rex");
+    let mut ui = Script {
+        keys: keys.concat().into(),
+        rows: Some(60),
+        ..Default::default()
+    };
+    agent_choice(&mut ui, &path, 0).unwrap();
+    let warned = ui.screens.last().unwrap();
+    assert!(ui.keys.is_empty(), "{warned}");
+    for part in [
+        "no agent has the tmux window api now",
+        "#37",
+        "#39",
+        "profile Edit: ",
+        "sequence start",
+        "Favourites",
+    ] {
+        assert!(warned.contains(part), "{part}: {warned}");
+    }
+    assert!(!warned.contains("#38"), "{warned}");
+    let config = mappings::load_config(&path).unwrap();
+    assert!(vibeconsole_core::rex::is(config.agents[0].host));
+    assert_eq!(saved(&path).1[1], Action::TmuxJump("api".into()));
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// Box 4, and what the row refuses.
