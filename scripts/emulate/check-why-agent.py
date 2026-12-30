@@ -105,9 +105,18 @@ class Session(Drive):
             time.sleep(0.05)
         return shown
 
+    def agents(self):
+        """v9 ticket 200: 3 Agents opens at once, whatever Orca does."""
+        start = time.monotonic()
+        os.write(self.run.master, b"3")
+        self.see("Add agent")
+        took = time.monotonic() - start
+        assert took < 1, took
+        return took
+
     def menu(self, name):
         """Its menu, how long it took to open, and closed again."""
-        self.pick(name, key="", seconds=15)  # the page itself waits for Orca's folders
+        self.pick(name, key="")
         start = time.monotonic()
         os.write(self.run.master, b"\r")
         shown = self.see("Go to it", "Choose session" if name in ("many", "ended", "away") else "Remove")
@@ -149,8 +158,7 @@ def session(home, tool):
 
     with Session(tool) as s:
         s.see("Release all", seconds=20)
-        s.type("3")
-        s.see("Add agent")
+        s.agents()
         slowest = 0
         for name, app in SILENT.items():
             shown, took = s.menu(name)
@@ -183,8 +191,10 @@ def session(home, tool):
     (home / "bin/tmux").write_text("#!/bin/sh\nexec sleep 60\n")
     with Session(tool) as s:
         s.see("Release all", seconds=20)
-        s.type("3")
-        s.see("Add agent")
+        took = s.agents()
+        s.see("checking Orca folders…", seconds=1)
+        s.see("Orca folders weren't checked: Orca didn't answer (is it running?)")
+        print(f"ok: 3 Agents opened in {took:.2f} s with an Orca that sleeps, and said so later")
         for name, app in (("own", "orca"), ("night", "orca-bot")):
             shown, took = s.menu(name)
             assert f"not known yet: waiting for {app}; look again in a moment" in shown and took < 1, (took, shown)

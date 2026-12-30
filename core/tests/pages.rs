@@ -76,7 +76,7 @@ fn list(
         .flat_map(|(tab, (page, _))| {
             let rows = pages.rows(tab, &run);
             (rows.into_iter().flat_map(|(_, rows)| rows))
-                .map(|row| (*page, said(&row)[0].clone(), row.open))
+                .map(|row| (*page, said(&row).concat(), row.open))
         })
         .collect()
 }
@@ -170,7 +170,7 @@ fn no_row_carries_a_terminals_drawing() {
                         "{page}: {text:?}"
                     );
                 }
-                kinds.push((row.kind, said(&row)[0].clone(), row.cells));
+                kinds.push((row.kind, said(&row).concat(), row.cells));
             }
         }
     }

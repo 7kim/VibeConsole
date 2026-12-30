@@ -14,6 +14,7 @@ use crate::usage::OfProject;
 use crate::{Control, Result, Stage, staged as stage};
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 /// What the pages list, read after each command and with the status refresh, never while
@@ -51,6 +52,9 @@ pub struct Pages {
     pub reporting: [String; crate::status::TOOLS.len()],
     /// v7.9 ticket 126: the Orca folder check for this visit to 3 Agents.
     pub orca_check: Option<OrcaFolderCheck>,
+    /// v9 ticket 200: the question to Orca under way, one at a time, and whether its answer is
+    /// still wanted (the same visit, the same folders).
+    pub orca_asked: Option<(Receiver<super::gather::OrcaFolders>, bool)>,
     /// v7.7 ticket 179: Start at login as the login service said when 8 System was drawn;
     /// None when it couldn't be read.
     pub login_on: Option<bool>,
@@ -131,6 +135,7 @@ impl Default for Pages {
             installer_tools: Vec::new(),
             reporting: Default::default(),
             orca_check: None,
+            orca_asked: None,
             login_on: None,
             undo_row: String::new(),
             insights: Vec::new(),
@@ -269,6 +274,7 @@ pub struct Card {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub kind: Kind,
+    /// None at all: the row keeps its place and shows nothing.
     pub lines: Vec<String>,
     pub cells: Option<(Table, Vec<Cell>)>,
     pub card: Option<Card>,
@@ -887,6 +893,8 @@ pub struct OrcaFolderCheck {
     pub folders: BTreeSet<String>,
     pub refused: BTreeSet<String>,
     pub unchecked: Option<String>,
+    /// v9 ticket 200: Orca hasn't answered yet.
+    pub asking: bool,
 }
 
 impl OrcaFolderCheck {
@@ -1533,7 +1541,11 @@ impl Pages {
             )],
             2 => {
                 let n = cap(config.agents.len());
-                let mut rows = vec![head("Agents · tmux attach -t vibe")];
+                // In the heading, so no row moves when the answer comes.
+                let mut rows = vec![head(match &self.orca_check {
+                    Some(check) if check.asking => "Agents · checking Orca folders…",
+                    _ => "Agents · tmux attach -t vibe",
+                })];
                 for (index, agent) in config.agents.iter().take(n).enumerate() {
                     let host = agent.runs();
                     let state = (run.agents.states.iter())
@@ -1571,9 +1583,13 @@ impl Pages {
                         Some(AGENT + index),
                     ));
                 }
-                if let Some(notice) = self.orca_check.as_ref().and_then(OrcaFolderCheck::notice) {
-                    rows.push(note(&notice));
-                }
+                // v9 ticket 200: always there, without a line until it says something: the rows
+                // under it keep their numbers, so the cursor stays on its own.
+                let notice = self.orca_check.as_ref().and_then(OrcaFolderCheck::notice);
+                rows.push(Row {
+                    lines: notice.into_iter().collect(),
+                    ..note("")
+                });
                 rows.push(one(
                     if n == 0 {
                         "No agents yet · Enter: Add agent".into()

@@ -101,84 +101,94 @@ pub fn installer_missing(
     }
     None
 }
-/// [`OrcaFolderCheck`] for `config`: `previous` while its folders are the same.
+/// [`OrcaFolderCheck`] for `config`: `previous` while its folders are the same. Waits for Orca.
 pub fn orca_folder_check(
     previous: Option<OrcaFolderCheck>,
     config: &mappings::Config,
     program: impl FnOnce() -> Result<String>,
     probe: impl FnMut(&[&str; 9]) -> OrcaWorkspaceProbe,
 ) -> OrcaFolderCheck {
-    let folders = config
-        .agents
-        .iter()
-        .filter(|agent| agent.host.backend().workspaces)
-        .filter_map(|agent| config.agent_directory(agent).ok().flatten())
-        .collect();
+    let folders = orca_folders(config);
     previous
         .filter(|check| check.folders == folders)
         .unwrap_or_else(|| {
-            let (refused, unchecked) = check_orca_folders(&folders, program, probe);
+            let (refused, unchecked) = check_orca_folders(folders.clone(), program, probe)();
             OrcaFolderCheck {
                 folders,
                 refused,
                 unchecked,
+                asking: false,
             }
         })
 }
+/// The folders of `config`'s Orca agents.
+fn orca_folders(config: &mappings::Config) -> BTreeSet<String> {
+    (config.agents.iter())
+        .filter(|agent| agent.host.backend().workspaces)
+        .filter_map(|agent| config.agent_directory(agent).ok().flatten())
+        .collect()
+}
+/// The folders Orca refuses, and why some or all weren't checked.
+pub type OrcaFolders = (BTreeSet<String>, Option<String>);
 const ORCA_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 pub const ORCA_NO_ANSWER: &str = "Orca didn't answer (is it running?)";
-/// One request per folder, with one deadline for the entire list.
+/// One request per folder, with one deadline for the entire list. Asked, and waited for, when
+/// what this returns is called.
 fn check_orca_folders(
-    folders: &BTreeSet<String>,
+    folders: BTreeSet<String>,
     program: impl FnOnce() -> Result<String>,
     mut probe: impl FnMut(&[&str; 9]) -> OrcaWorkspaceProbe,
-) -> (BTreeSet<String>, Option<String>) {
-    let mut refused = BTreeSet::new();
+) -> Box<dyn FnOnce() -> OrcaFolders + Send> {
     if folders.is_empty() {
-        return (refused, None);
+        return Box::new(Default::default);
     }
     let program = match program() {
         Ok(program) => program,
-        Err(error) => return (refused, Some(error.to_string())),
-    };
-    let deadline = Instant::now() + ORCA_CHECK_TIMEOUT;
-    let (send, recv) = std::sync::mpsc::channel();
-    for folder in folders {
-        let worktree = crate::actions::orca_worktree(folder);
-        let probe = probe(&orca_workspace_args(&program, &worktree, "--signal=KILL"));
-        let send = send.clone();
-        let folder = folder.clone();
-        // A failed spawn or an expired command contributes no answer.
-        let _ = std::thread::Builder::new().spawn(move || {
-            if Instant::now() < deadline
-                && let Some(has_workspace) = probe()
-                && Instant::now() < deadline
-            {
-                let _ = send.send((folder, has_workspace));
-            }
-        });
-    }
-    drop(send);
-    let mut answered = 0;
-    for _ in folders {
-        let Ok((folder, has_workspace)) =
-            recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        else {
-            break;
-        };
-        answered += 1;
-        if !has_workspace {
-            refused.insert(folder);
+        Err(error) => {
+            let error = error.to_string();
+            return Box::new(|| (BTreeSet::new(), Some(error)));
         }
-    }
-    let unchecked = if answered == folders.len() {
-        None
-    } else if answered == 0 {
-        Some(ORCA_NO_ANSWER.to_owned())
-    } else {
-        Some("some workspace requests got no reply".into())
     };
-    (refused, unchecked)
+    let asks = (folders.into_iter())
+        .map(|folder| {
+            let worktree = crate::actions::orca_worktree(&folder);
+            let probe = probe(&orca_workspace_args(&program, &worktree, "--signal=KILL"));
+            (folder, probe)
+        })
+        .collect::<Vec<_>>();
+    Box::new(move || {
+        let (mut refused, asked) = (BTreeSet::new(), asks.len());
+        let deadline = Instant::now() + ORCA_CHECK_TIMEOUT;
+        let (send, recv) = std::sync::mpsc::channel();
+        for (folder, probe) in asks {
+            let send = send.clone();
+            // A failed spawn or an expired command contributes no answer.
+            let _ = std::thread::Builder::new().spawn(move || {
+                if Instant::now() < deadline
+                    && let Some(has_workspace) = probe()
+                    && Instant::now() < deadline
+                {
+                    let _ = send.send((folder, has_workspace));
+                }
+            });
+        }
+        drop(send);
+        let mut answered = 0;
+        while let Ok((folder, has_workspace)) =
+            recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            answered += 1;
+            if !has_workspace {
+                refused.insert(folder);
+            }
+        }
+        let unchecked = match answered {
+            all if all == asked => None,
+            0 => Some(ORCA_NO_ANSWER.to_owned()),
+            _ => Some("some workspace requests got no reply".into()),
+        };
+        (refused, unchecked)
+    })
 }
 pub fn orca_workspace_args<'a>(
     program: &'a str,
@@ -484,15 +494,20 @@ impl Pages {
         if tab == 2 && self.needs.is_some() {
             // v9 ticket 188: "What needs me?" doesn't show the check, which can wait on Orca.
         } else if tab == 2 {
-            let previous = self.orca_check.take();
-            self.orca_check = Some(orca_folder_check(
-                previous,
-                &config,
-                O::orca_program,
-                |args| outside.orca_workspace_probe(args),
-            ));
+            let folders = orca_folders(&config);
+            let checked = self.orca_check.as_ref();
+            if checked.is_none_or(|check| check.folders != folders) {
+                self.forget_orca_check();
+                self.orca_check = Some(OrcaFolderCheck {
+                    asking: !folders.is_empty(),
+                    folders,
+                    refused: BTreeSet::new(),
+                    unchecked: None,
+                });
+                self.ask_orca_folders(outside);
+            }
         } else {
-            self.orca_check = None;
+            self.forget_orca_check();
         }
         if tab == 7 {
             // v7.7 ticket 179: asked each time, never a saved copy (ticket 21).
@@ -504,6 +519,51 @@ impl Pages {
         }
         self.view = Some(config);
         notice
+    }
+    /// The visit is over, or its folders changed: an answer still to come changes nothing.
+    fn forget_orca_check(&mut self) {
+        self.orca_check = None;
+        if let Some((_, wanted)) = &mut self.orca_asked {
+            *wanted = false;
+        }
+    }
+    /// v9 ticket 200: asks Orca beside the session. While an earlier question is under way it
+    /// waits for its end ([`Self::take_orca_folders`]).
+    fn ask_orca_folders<O: Outside>(&mut self, outside: &mut O) {
+        let check = self.orca_check.as_ref().filter(|check| check.asking);
+        let (Some(check), None) = (check, &self.orca_asked) else {
+            return;
+        };
+        let ask = check_orca_folders(check.folders.clone(), O::orca_program, |args| {
+            outside.orca_workspace_probe(args)
+        });
+        let (sender, answer) = std::sync::mpsc::channel();
+        // A thread that can't start drops the sender: heard as no answer.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = sender.send(ask());
+            crate::system::wake::wake();
+        });
+        self.orca_asked = Some((answer, true));
+    }
+    /// What Orca answered, once it has.
+    pub fn take_orca_folders<O: Outside>(&mut self, outside: &mut O) {
+        use std::sync::mpsc::TryRecvError;
+        let Some((answer, wanted)) = &self.orca_asked else {
+            return;
+        };
+        let (refused, unchecked) = match answer.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => (BTreeSet::new(), Some(ORCA_NO_ANSWER.into())),
+        };
+        let wanted = *wanted;
+        self.orca_asked = None;
+        match &mut self.orca_check {
+            Some(check) if wanted => {
+                (check.refused, check.unchecked, check.asking) = (refused, unchecked, false);
+            }
+            _ => self.ask_orca_folders(outside),
+        }
     }
     /// Insights' panes from the last 40 weeks of day files, or more for its range.
     pub fn read_insights(&mut self, usage: Option<&Path>) -> Option<String> {

@@ -20874,6 +20874,7 @@ fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
 fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
     loop {
         ui.follow_needs(); // v9 ticket 188
+        ui.follow_orca_folders();
         // Keep the displayed Problems rows stable until the key for this frame is handled.
         if ui.tab == 7 {
             if ui

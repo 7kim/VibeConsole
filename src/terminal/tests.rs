@@ -5892,7 +5892,7 @@ fn agents_rows_show_cli_hooks_and_last_report_per_tool() {
             .tab_panes(2, 200, usize::MAX)
             .into_iter()
             .flat_map(|(_, entries)| entries)
-            .map(|(lines, open)| (lines[0].trim_start().to_owned(), open))
+            .map(|(lines, open)| (lines.concat().trim_start().to_owned(), open))
             .collect::<Vec<_>>();
         let row = |tool: &str| {
             rows.iter()
@@ -5982,7 +5982,7 @@ fn agents_rows_show_cli_hooks_and_last_report_per_tool() {
         .tab_panes(2, 200, usize::MAX)
         .into_iter()
         .flat_map(|(_, entries)| entries)
-        .map(|(lines, _)| lines[0].clone())
+        .map(|(lines, _)| lines.concat())
         .collect::<Vec<_>>()
         .join("\n");
     for text in [
@@ -6140,7 +6140,7 @@ fn install_agents_marks_found_ones_and_installs_after_the_confirm() {
         .tab_panes(2, 120, usize::MAX)
         .into_iter()
         .flat_map(|(_, entries)| entries)
-        .map(|(lines, open)| (lines[0].clone(), open))
+        .map(|(lines, open)| (lines.concat(), open))
         .collect::<Vec<_>>();
     let row = |text: &str| {
         rows.iter()
@@ -6207,7 +6207,8 @@ fn install_agents_marks_found_ones_and_installs_after_the_confirm() {
         .into_iter()
         .flat_map(|(_, entries)| entries)
         .find(|(lines, _)| {
-            lines[0].contains("Oh My Pi") && !lines[0].trim_start().starts_with("Oh My Pi · CLI")
+            lines.concat().contains("Oh My Pi")
+                && !lines.concat().trim_start().starts_with("Oh My Pi · CLI")
         })
         .unwrap();
     assert!(omp.0[0].contains("installed · unavailable on this PATH"));
@@ -23276,9 +23277,10 @@ fn agents_tab_marks_orca_agents_whose_folder_orca_refuses() {
     ui.tab = 2;
     let rows = |ui: &mut Terminal| {
         ui.read_view(None);
+        orca_folders::answered(ui);
         (ui.tab_panes(2, 300, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries)
-            .map(|(lines, _)| lines[0].trim_start().to_owned())
+            .map(|(lines, _)| lines.concat().trim_start().to_owned())
             .collect::<Vec<_>>()
     };
     let row = |rows: &[String], name: &str| {
@@ -23374,6 +23376,9 @@ fn agents_tab_checks_slow_orca_folders_with_one_deadline() {
         });
         let start = Instant::now();
         ui.read_view(None);
+        let opened = start.elapsed();
+        assert!(opened < Duration::from_secs(1), "opened in {opened:?}");
+        orca_folders::answered(&mut ui);
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(max_elapsed),
@@ -37894,6 +37899,7 @@ mod herdr;
 mod insights;
 mod open_menus;
 mod orca_bots;
+mod orca_folders;
 mod profile_menu;
 mod projects;
 mod refresh;

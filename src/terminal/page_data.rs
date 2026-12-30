@@ -77,6 +77,12 @@ impl Terminal {
             self.notice = notice;
         }
     }
+    /// v9 ticket 200: what Orca answered about 3 Agents' folders, before a frame.
+    pub(super) fn follow_orca_folders(&mut self) {
+        if self.pages.orca_asked.is_some() {
+            self.fill(|pages, _, outside| pages.take_orca_folders(outside));
+        }
+    }
     /// The controls as they are now.
     pub(super) fn controls(&self) -> Controls<'_> {
         Controls {
