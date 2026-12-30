@@ -332,9 +332,36 @@ pub fn read_codex(path: &Path, cache: &mut CodexRead) -> std::io::Result<()> {
     Ok(()) // the rest waits for the next refresh
 }
 
+/// v9 ticket 198: the settings folder session (`id`, `program`) runs with: the one its hook saw
+/// (`home` when it saw none). With a file from before that ticket: its launch line's, else its
+/// process's (when `ask`ed), else `home`. `agent`: the name and launch line of the agent it is,
+/// when VibeConsole starts that one itself.
+pub(crate) fn session_home(
+    dir: &Path,
+    (id, program): (&str, &str),
+    agent: Option<(&str, &str)>,
+    home: &Path,
+    ask: bool,
+) -> PathBuf {
+    let tool = (crate::status::TOOLS.iter()).find(|tool| tool.program == program);
+    let variable = tool.map_or("", |tool| tool.folder_variable);
+    let kept = || crate::status::last_folder_in(dir, agent?.0, id, home);
+    let named = || {
+        (agent?.1.split_whitespace())
+            .find_map(|word| word.strip_prefix(variable)?.strip_prefix('='))
+            .filter(|folder| folder.starts_with('/'))
+            .map(PathBuf::from)
+    };
+    kept().or_else(named).unwrap_or_else(|| {
+        match crate::status::session_pid_in(dir, id).filter(|pid| ask && *pid > 0) {
+            Some(pid) => home_of(pid, variable, home),
+            None => home.to_owned(),
+        }
+    })
+}
 /// v9 ticket 03 review: the settings folder process `pid` runs with: the one `variable` (Codex's
 /// `CODEX_HOME`) names there, else `home`. A second account usually runs under its own.
-pub(crate) fn home_of(pid: u32, variable: &str, home: &Path) -> PathBuf {
+fn home_of(pid: u32, variable: &str, home: &Path) -> PathBuf {
     (crate::system::process::environment(pid).iter())
         .find_map(|var| var.strip_prefix(variable.as_bytes())?.strip_prefix(b"="))
         .filter(|dir| dir.first() == Some(&b'/'))

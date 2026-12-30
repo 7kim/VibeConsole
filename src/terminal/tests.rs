@@ -7864,6 +7864,9 @@ fn a_tmux_agents_numbers_follow_the_program_its_hook_ran_as() {
     std::fs::create_dir_all(&state).unwrap();
     let days = dir.join("codex/sessions/2026/12/21");
     std::fs::create_dir_all(&days).unwrap();
+    let other = dir.join("other-codex");
+    let shell = format!("\tcodex\t{}", other.display());
+    let launch = format!("CODEX_HOME={} codex", other.display());
     // (agent, launch, what its last-session file adds to the ID, the context its row shows).
     // Every session has a Codex file at 91% and status line numbers at 44%, and every agent an
     // earlier program's own context file at 33%.
@@ -7876,14 +7879,27 @@ fn a_tmux_agents_numbers_follow_the_program_its_hook_ran_as() {
         ("k61-omp", "codex", "\tomp", "44%"),
         ("k61-pi", "codex", "\tpi", "44%"),
         ("k61-opencode", "codex", "\topencode", "44%"),
+        // v9 ticket 198: a Codex folder of its own, set in its shell (its hook kept it) or on
+        // its launch line; without either its numbers aren't found.
+        ("k198-shell", "codex", shell.as_str(), "91%"),
+        ("k198-launch", launch.as_str(), "\tcodex", "91%"),
+        ("k198-neither", "codex", "\tcodex", "—"),
+        // Its hook saw no variable: the usual folder, whatever its launch line says now.
+        ("usual-198", launch.as_str(), "\tcodex\t", "91%"),
     ];
+    let other_days = other.join("sessions/2026/12/21");
+    std::fs::create_dir_all(&other_days).unwrap();
     let mut config = mappings::load_config(&ui.path).unwrap();
     let mut files = Vec::new();
     for (n, (name, launch, program, _)) in agents.iter().enumerate() {
         let agent = mappings::Agent::new(name, launch, name).unwrap();
         config.agents.push(agent);
-        let id = format!("01a298be-6006-7253-86e3-61626041f7e{n}");
+        let id = format!("01a298be-6006-7253-86e3-61626041f7{n:02x}");
         let rollout = include_str!("../../testdata/codex-rollout-fedora44.jsonl");
+        let days = match name.starts_with("k198") {
+            true => &other_days,
+            false => &days,
+        };
         std::fs::write(days.join(format!("rollout-x-{id}.jsonl")), rollout).unwrap();
         claude_line(&id, "/home/me/.claude", "Opus", "1.5", "44", "10");
         let last = state.join(format!("last-session-{name}"));

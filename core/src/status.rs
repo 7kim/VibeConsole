@@ -358,7 +358,9 @@ fn report_named(
     }
     // v7.9 ticket 15: best effort; only a single-use prompt's note loses its session id.
     if let (Some((id, program)), Ok(dir)) = (session_program, state_dir())
-        && keep_last_session(&dir, agent, id, program).is_ok()
+        && let folder = (TOOLS.iter().find(|tool| tool.program == program))
+            .and_then(|tool| std::env::var(tool.folder_variable).ok())
+        && keep_last_session(&dir, agent, id, program, folder.as_deref()).is_ok()
     {
         // What it said before it was added as this agent (v9 ticket 191).
         let _ = std::fs::remove_file(dir.join(format!("session-{id}")));
@@ -369,18 +371,46 @@ fn report_named(
 /// v7.9 ticket 15: the session id of a named agent's latest hook event, kept so a
 /// single-use prompt's note can name the session it went to. Never the prompt or reply.
 /// v9 ticket 61: with the program its hook ran as, so Live reads that program's numbers.
-fn keep_last_session(dir: &Path, agent: &str, id: &str, program: &str) -> Result<()> {
+/// v9 ticket 198: and the settings `folder` that program runs with, when its hook sees one: a
+/// variable set in the shell is in no launch line. Kept only when usable, else empty: it runs
+/// with the usual one. Never shown.
+fn keep_last_session(
+    dir: &Path,
+    agent: &str,
+    id: &str,
+    program: &str,
+    folder: Option<&str>,
+) -> Result<()> {
     if !crate::mappings::simple_name(agent)
         || !valid_session_id(id)
         || !programs().any(|known| known == program)
     {
         return Err("invalid agent name, session id or program".into());
     }
+    let folder = folder.filter(|f| usable_folder(f)).unwrap_or_default();
     std::fs::create_dir_all(dir)?;
     crate::actions::write_atomic(
         &dir.join(format!("last-session-{agent}")),
-        &format!("{id}\t{program}\n"),
+        &format!("{id}\t{program}\t{folder}\n"),
     )
+}
+fn usable_folder(folder: &str) -> bool {
+    let path = Path::new(folder);
+    path.is_absolute() && !folder.contains(char::is_control) && path.is_dir()
+}
+/// v9 ticket 198: the settings folder `agent`'s hook kept with session `id`; `usual` when it saw
+/// no usable one. None: a file from before that ticket, or of another session.
+pub(crate) fn last_folder_in(dir: &Path, agent: &str, id: &str, usual: &Path) -> Option<PathBuf> {
+    if !crate::mappings::simple_name(agent) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join(format!("last-session-{agent}"))).ok()?;
+    let mut fields = text.trim_end_matches('\n').splitn(3, '\t');
+    let folder = (fields.next() == Some(id)).then(|| fields.nth(1))??;
+    Some(match usable_folder(folder) {
+        true => folder.into(),
+        false => usual.into(),
+    })
 }
 /// The id `keep_last_session` kept for `agent`, if any and still valid, and its program: None
 /// in a file from before v9 ticket 61, "" for one VibeConsole doesn't know.
@@ -390,7 +420,11 @@ pub fn last_session_in(dir: &Path, agent: &str) -> Option<(String, Option<&'stat
     }
     let text = std::fs::read_to_string(dir.join(format!("last-session-{agent}"))).ok()?;
     let (id, program) = match text.trim_end_matches('\n').split_once('\t') {
-        Some((id, program)) => (id, Some(programs().find(|p| *p == program).unwrap_or(""))),
+        Some((id, rest)) => {
+            let program = rest.split('\t').next();
+            let known = programs().find(|known| program == Some(known));
+            (id, Some(known.unwrap_or("")))
+        }
         None => (text.trim_end(), None),
     };
     valid_session_id(id).then(|| (id.to_owned(), program))
@@ -3543,18 +3577,38 @@ mod tests {
         // v9 ticket 61: with the program its hook ran as; older files have none.
         let id = "4f2a-b_9".to_owned();
         for program in ["claude", "codex", "omp", "pi", "opencode"] {
-            keep_last_session(&dir, "claude", &id, program).unwrap();
+            keep_last_session(&dir, "claude", &id, program, None).unwrap();
             let kept = last_session_in(&dir, "claude");
             assert_eq!(kept, Some((id.clone(), Some(program))));
         }
-        assert!(keep_last_session(&dir, "claude", "a/b", "claude").is_err());
-        assert!(keep_last_session(&dir, "claude", "ok", "other").is_err());
-        assert!(keep_last_session(&dir, "../x", "ok", "claude").is_err());
+        assert!(keep_last_session(&dir, "claude", "a/b", "claude", None).is_err());
+        assert!(keep_last_session(&dir, "claude", "ok", "other", None).is_err());
+        assert!(keep_last_session(&dir, "../x", "ok", "claude", None).is_err());
         for (text, program) in [("4f2a-b_9\n", None), ("4f2a-b_9\tother\n", Some(""))] {
             std::fs::write(dir.join("last-session-old"), text).unwrap();
             assert_eq!(last_session_in(&dir, "old"), Some((id.clone(), program)));
         }
         assert_eq!(last_session_in(&dir, "../x"), None);
+        // v9 ticket 198: a folder is kept with that session only, and only a usable one.
+        let odd = dir.join("new\nline");
+        std::fs::create_dir(&odd).unwrap();
+        let (own, gone) = (dir.to_str().unwrap(), dir.join("gone"));
+        let usual = Path::new("/usual");
+        for (folder, kept) in [
+            (Some(own), dir.as_path()),
+            (None, usual),
+            (Some("."), usual),
+            (gone.to_str(), usual),
+            (odd.to_str(), usual),
+        ] {
+            keep_last_session(&dir, "claude", &id, "codex", folder).unwrap();
+            let found = last_folder_in(&dir, "claude", &id, usual);
+            assert_eq!(found.as_deref(), Some(kept), "{folder:?}");
+            assert_eq!(last_folder_in(&dir, "claude", "other", usual), None);
+            let session = last_session_in(&dir, "claude");
+            assert_eq!(session, Some((id.clone(), Some("codex"))));
+        }
+        assert_eq!(last_folder_in(&dir, "old", &id, usual), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -79,8 +79,8 @@ pub struct Agents {
     /// v9 ticket 152: each live Orca agent's hook session as [`Self::settle`] found it, for that
     /// refresh's numbers only.
     pub hook_ids: BTreeMap<String, Option<String>>,
-    /// v9 ticket 03 review: whether each agent (as `places`) launches Codex.
-    pub codex: Vec<bool>,
+    /// Each agent's launch line (as `places`).
+    pub launches: Vec<String>,
     /// A Codex session's own home is asked of its process; tests keep to `codex_sessions`.
     pub ask_processes: bool,
     /// Where processes and their parents are read; tests have a made-up folder.
@@ -223,7 +223,7 @@ impl Default for Agents {
             folder_said: BTreeMap::new(),
             folder_elsewhere: BTreeMap::new(),
             hook_ids: BTreeMap::new(),
-            codex: Vec::new(),
+            launches: Vec::new(),
             ask_processes: false,
             processes: crate::system::process::PROCESSES.into(),
             t3_sessions: BTreeMap::new(),
@@ -516,11 +516,7 @@ impl Agents {
     }
     /// Each agent's place, project and last report.
     pub fn read(&mut self, config: &mappings::Config, lights: &Lights) {
-        // Review: the program, past `env` and `NAME=value` words, by its file name.
-        // v9 ticket 61: only for a last-session file that names no program.
-        self.codex = (config.agents.iter())
-            .map(|a| program_of(&a.launch) == Some("codex"))
-            .collect();
+        self.launches = config.agents.iter().map(|a| a.launch.clone()).collect();
         self.places = config
             .agents
             .iter()
@@ -741,7 +737,10 @@ impl Agents {
                 continue;
             }
             let orca = self.places.get(index).map(|(host, _)| *host) == Some(mappings::Host::Orca);
-            let codex = self.codex.get(index).copied().unwrap_or(false);
+            // Review: the program, past `env` and `NAME=value` words, by its file name.
+            let launch = self.launches.get(index).cloned().unwrap_or_default();
+            let codex = program_of(&launch) == Some("codex");
+            let started = self.t3_session(name).is_none() && !orca;
             // v9 ticket 61: a tmux agent's by the program its hook ran as; a file without one
             // goes by the launch command.
             let mut own = true;
@@ -762,19 +761,21 @@ impl Agents {
                 },
                 None => None,
             };
-            rows.push((name.clone(), id, own));
+            rows.push((name.clone(), id, own, started.then_some(launch)));
         }
         for (folder, ids) in &self.folder_ids {
             let id = match &ids[..] {
                 [(id, kind, _)] if !id.is_empty() => Some((id.clone(), *kind == "codex")),
                 _ => None,
             };
-            rows.push((folder.clone(), id, false));
+            rows.push((folder.clone(), id, false, None));
         }
         self.contexts.clear();
-        for (key, id, agent) in rows {
-            let found = (id.and_then(|(id, codex)| self.session_numbers(&dir, &id, codex)))
-                .or_else(|| agent.then(|| self.agent_context(&dir, &key)).flatten());
+        for (key, id, agent, launch) in rows {
+            let started = launch.as_deref().map(|launch| (key.as_str(), launch));
+            let found = (id
+                .and_then(|(id, codex)| self.session_numbers(&dir, &id, codex, started)))
+            .or_else(|| agent.then(|| self.agent_context(&dir, &key)).flatten());
             if let Some(found) = found {
                 self.contexts.insert(key, found);
             }
@@ -787,12 +788,13 @@ impl Agents {
         crate::status::transcript_tokens(&path, cache).ok()
     }
     /// v9 ticket 03: session `id`'s numbers: Claude's status line's, or (`codex`) its Codex
-    /// session file's, found under the Codex home that session's process runs with.
+    /// session file's, found under the Codex home that session runs with (`agent`: as in `session_home`).
     fn session_numbers(
         &mut self,
         dir: &Path,
         id: &str,
         codex: bool,
+        agent: Option<(&str, &str)>,
     ) -> Option<(Numbers, std::time::SystemTime)> {
         if !codex {
             let (mut found, at) = numbers::read_claude(dir, id)?;
@@ -812,14 +814,9 @@ impl Agents {
                     return None;
                 }
                 let sessions = self.codex_sessions.clone()?;
-                let sessions = match crate::status::session_pid_in(dir, id)
-                    .filter(|pid| *pid > 0 && self.ask_processes)
-                {
-                    Some(pid) => {
-                        numbers::home_of(pid, "CODEX_HOME", sessions.parent()?).join("sessions")
-                    }
-                    None => sessions,
-                };
+                let (home, ask) = (sessions.parent()?, self.ask_processes);
+                let sessions =
+                    numbers::session_home(dir, (id, "codex"), agent, home, ask).join("sessions");
                 let Some(file) = numbers::codex_file(&sessions, id) else {
                     self.codex_missing.insert(id.to_owned(), Instant::now());
                     return None;
