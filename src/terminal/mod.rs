@@ -11076,10 +11076,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 agent.session.clone_from(&bot);
             }
             if let Some(old) = &existing {
-                // v9 ticket 105: whatever names it follows, in the same save.
-                if old.name != name {
-                    config.rename_agent(&old.name, &name);
-                }
+                change_agents::follow(&mut config, old, &agent);
                 config.agents[index] = agent;
             } else {
                 config.agents.push(agent);
@@ -11088,6 +11085,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         })();
         if let (Ok(()), Some(old)) = (&saved, &existing) {
             t3::keep_thread(ui, old, Some((&name, host)))?;
+            change_agents::left_in_tmux(ui, path, old, host)?;
         }
         match (saved, unchecked) {
             (Err(error), _) => {
