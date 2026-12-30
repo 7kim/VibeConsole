@@ -37,10 +37,11 @@ fn on(screen: &[String]) -> &str {
     let mut words = row.into_iter().flat_map(str::split_whitespace);
     words.find(|word| *word != "●").unwrap_or("")
 }
+fn place_of(screen: &[String], text: &str) -> Option<usize> {
+    screen.iter().position(|line| line.contains(text))
+}
 fn place(screen: &[String], agent: &str) -> usize {
-    let mut rows = screen.iter();
-    rows.position(|line| line.contains(agent))
-        .unwrap_or_else(|| panic!("{agent}: {}", screen.join("\n")))
+    place_of(screen, agent).unwrap_or_else(|| panic!("{agent}: {}", screen.join("\n")))
 }
 /// What Enter opened: the menu of `agent`.
 fn offers(screen: &[String], agent: &str) {
@@ -287,5 +288,172 @@ fn what_moved_opens_the_row_it_names_on_live() {
     assert_eq!(on(&screens[1]), "ce-other");
     let last = screens.last().unwrap().join("\n");
     assert!(ui.tab == 0 && last.contains("> ❚❚ Pause"), "{last}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 203: what a find screen has chosen, without its page.
+fn chosen(screen: &[String]) -> &str {
+    let row = screen
+        .iter()
+        .find_map(|line| line.split("> Live › ").nth(1));
+    row.unwrap_or("").trim_start_matches("● ")
+}
+fn finds(query: &str) -> Vec<Step> {
+    let keys = format!("/{query}").into_bytes().into_iter();
+    keys.map(|b| Step::Key(if b == b' ' { Space } else { Character(b) }))
+        .collect()
+}
+
+/// The order changes while Find is open, then again in the turn after Enter; each time from 1 Live
+/// itself, from another tab, and before any key reached 1 Live.
+#[test]
+fn find_goes_to_the_agent_you_picked_when_the_order_changes() {
+    for (name, tab, started) in [
+        ("cur-find-live", 0, true),
+        ("cur-find-tab", 1, true),
+        ("cur-find-start", 1, false),
+    ] {
+        let (dir, mut ui) = live(
+            name,
+            &[("fa-top", Thinking), ("fa-mine", Idle), ("fa-last", Idle)],
+        );
+        (ui.tab, ui.live_start) = (tab, !started);
+        let mut steps = finds("live fa-");
+        steps.extend([
+            Step::Key(Down),
+            becomes("fa-mine", NeedsInput),
+            Step::Key(Key::Focus(true)), // a turn of its own
+            Step::Key(Enter),
+            becomes("fa-last", NeedsInput),
+            becomes("fa-mine", Idle),
+            Step::Key(Enter),
+            Step::Key(Escape),
+            Step::Key(Escape),
+        ]);
+        let screens = play(&mut ui, steps);
+        let picks = (screens.iter())
+            .filter(|s| s.join("\n").contains("matches in"))
+            .map(|s| chosen(s).split(' ').next().unwrap())
+            .collect::<Vec<_>>();
+        let down = picks.iter().position(|p| *p == "fa-mine").unwrap();
+        assert!(picks[down..].iter().all(|p| *p == "fa-mine"), "{picks:?}");
+        assert!(picks.len() > down + 1, "{picks:?}");
+        let last = screens.last().unwrap();
+        assert_eq!((ui.tab, on(last)), (0, "fa-mine"), "{}", last.join("\n"));
+        assert!(place(last, "fa-top") < place(last, "fa-mine"));
+        let menu = screens.iter().find(|s| s.join("\n").contains("Go to it"));
+        offers(menu.expect(name), "fa-mine");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Up and Down go on from the match that is drawn, typing starts at the first one, and an agent
+/// that is gone leaves the highlight at its place.
+#[test]
+fn in_find_keys_go_on_from_the_match_that_is_drawn() {
+    let (dir, mut ui) = live(
+        "cur-find-keys",
+        &[("fb-one", Thinking), ("fb-two", Idle), ("fb-three", Idle)],
+    );
+    let remove = Step::With(Box::new(|ui: &mut Terminal| {
+        let mut config = mappings::load_config(&ui.path).unwrap();
+        config.agents.retain(|a| a.name != "fb-one");
+        mappings::save_config(&ui.path, &config).unwrap();
+        ui.status_at = Instant::now().checked_sub(STATUS_EVERY).unwrap();
+        Ok(())
+    }));
+    let mut steps = finds("live fb");
+    steps.extend([
+        Step::Key(Down),
+        Step::Key(Down),
+        becomes("fb-three", NeedsInput), // it is first now
+        Step::Key(Key::Focus(true)),
+        Step::Key(Down),
+        Step::Key(Character(b'-')),
+        Step::Key(Down),
+        Step::Key(Character(b'o')), // fb-one alone
+        Step::Key(Backspace),
+        Step::Key(Down),
+        remove,
+        Step::Key(Key::Focus(true)),
+        Step::Key(Enter),
+        Step::Key(Escape),
+    ]);
+    let screens = play(&mut ui, steps);
+    let mut picks = (screens.iter())
+        .filter(|s| s.join("\n").contains("matches in"))
+        .map(|s| chosen(s).split(' ').next().unwrap())
+        .collect::<Vec<_>>();
+    picks.dedup(); // some turns only read a change
+    let from = picks.iter().position(|p| *p == "fb-two").unwrap();
+    assert_eq!(
+        picks[from..],
+        [
+            "fb-two", "fb-three", "fb-one", "fb-three", "fb-one", "fb-three", "fb-one", "fb-two"
+        ]
+    );
+    assert_eq!(on(screens.last().unwrap()), "fb-two");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The order changes after Enter, before the list is read again.
+#[test]
+fn a_change_read_in_the_turn_after_enter_leaves_the_cursor_on_the_pick() {
+    let agents = [("fc-top", Thinking), ("fc-mine", Idle), ("fc-last", Idle)];
+    let (dir, mut ui) = live("cur-find-after", &agents);
+    let mut steps = finds("live fc-mine").split_off(1);
+    steps.push(Step::Key(Enter));
+    ui.script = Some(Play {
+        steps: steps.into(),
+        ..Play::default()
+    });
+    ui.find().unwrap();
+    crate::status::write("fc-last", NeedsInput).unwrap();
+    ui.status_at = Instant::now().checked_sub(STATUS_EVERY).unwrap();
+    let screens = play(&mut ui, [Enter, Escape, Escape].map(Step::Key).into());
+    assert!(place(&screens[0], "fc-last") < place(&screens[0], "fc-mine"));
+    assert_eq!(on(&screens[0]), "fc-mine");
+    offers(&screens[1], "fc-mine");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A space is typing too: it starts at the first match, whatever moved in that turn.
+#[test]
+fn in_find_a_space_starts_at_the_first_match() {
+    let agents = [("fd-one", Thinking), ("fd-two", Idle)];
+    let (dir, mut ui) = live("cur-find-space", &agents);
+    let mut steps = finds("live fd-");
+    steps.extend([Down, Space, Escape, Escape].map(Step::Key));
+    let screens = play(&mut ui, steps);
+    let picks = screens.iter().map(|s| chosen(s).split(' ').next().unwrap());
+    let picks = picks.filter(|p| p.starts_with("fd-")).collect::<Vec<_>>();
+    assert_eq!(picks[picks.len() - 2..], ["fd-two", "fd-one"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// In Focus an old name's line goes to the first row, an agent; the highlight stays on the line.
+#[test]
+fn in_find_the_highlight_stays_on_an_old_name() {
+    let agents = [("fe-one", NeedsInput), ("fe-two", NeedsInput)];
+    let (dir, mut ui) = live("cur-find-old", &agents);
+    let mut steps = vec![Step::Key(Character(b'z'))];
+    steps.extend(finds("live"));
+    steps.extend([
+        Step::Key(Down),
+        Step::Key(Down),
+        becomes("fe-one", AgentState::NeedsDecision), // fe-two is first now
+        Step::Key(Key::Focus(true)),
+        Step::Key(Key::Focus(true)),
+        Step::Key(Escape),
+        Step::Key(Escape),
+        Step::Key(Escape),
+    ]);
+    let screens = play(&mut ui, steps);
+    let mut finds = screens
+        .iter()
+        .filter(|s| place_of(s, "matches in").is_some());
+    let last = finds.next_back().unwrap();
+    assert!(place(last, "› ● fe-two") < place(last, "› ● fe-one"));
+    assert!(place_of(last, "> /pause → 1 Live").is_some(), "{last:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }

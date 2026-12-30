@@ -2778,7 +2778,7 @@ impl Terminal {
     /// that tab and selects the row, Esc closes. Find opens nothing and fires nothing itself.
     fn find(&mut self) -> Result<()> {
         let mut query = String::new();
-        let mut at = 0;
+        let (mut at, mut on) = (0, None);
         self.at_menu = false;
         let picked = loop {
             // v7.7 ticket 165: `>` lists actions; Enter runs one once, through the dispatcher.
@@ -2836,7 +2836,9 @@ impl Terminal {
                 continue;
             }
             let matches = self.find_rows(&query);
-            at = at.min(matches.len().saturating_sub(1));
+            let mut agents = self.matched_agents(&matches);
+            at = cursor::still_on(&agents, at, &on);
+            let typed = query.len();
             let mut tabs = matches.iter().map(|m| m.1).collect::<Vec<_>>();
             tabs.dedup();
             let mut text = format!(
@@ -2857,7 +2859,9 @@ impl Terminal {
                     return Err(error);
                 }
                 Ok(Some(Key::Escape)) => break None,
-                Ok(Some(Key::Enter)) => break matches.get(at).map(|m| (m.1, m.2)),
+                Ok(Some(Key::Enter)) => {
+                    break matches.get(at).map(|m| (m.1, m.2, agents.swap_remove(at)));
+                }
                 Ok(Some(Key::Up)) => at = at.saturating_sub(1),
                 Ok(Some(Key::Down)) => at = (at + 1).min(matches.len().saturating_sub(1)),
                 Ok(Some(Key::Backspace)) => {
@@ -2868,15 +2872,16 @@ impl Terminal {
                     query.push(char::from(c));
                     at = 0;
                 }
-                Ok(Some(Key::Space)) if query.len() < 64 => query.push(' '),
+                Ok(Some(Key::Space)) if query.len() < 64 => (query, at) = (query + " ", 0),
                 _ => {}
             }
+            on = (query.len() == typed)
+                .then(|| agents.get(at).cloned().flatten())
+                .flatten();
         };
         self.at_menu = true;
-        if let Some((tab, entry)) = picked {
-            self.tab = tab;
-            self.menu = entry;
-            self.drawn_rows = cursor::Drawn::default();
+        if let Some((tab, entry, agent)) = picked {
+            self.go_to_match(tab, entry, agent);
             self.opened_by = Opener::Find; // v7.7 ticket 204: Enter there pauses as /pause
             self.read_view(None);
         }

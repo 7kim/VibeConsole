@@ -3,7 +3,7 @@
 # dependencies = ["pyte"]
 # ///
 """v9 ticket 194: in the real binary the cursor on 1 Live stays on its agent when the order changes,
-also while another tab is open (v9 ticket 202).
+also while another tab (v9 ticket 202) or Find (v9 ticket 203) is open.
 Run: uv run scripts/emulate/check-live-cursor.py (VIBECONSOLE_BINARY=… for the installed build)
 
 Checks, in drive.py's sandbox (--emulated, bwrap; herdr and tmux are recorded, never run): on 1 Live's table, its
@@ -40,6 +40,18 @@ def order(d, *names, on=None):
         if listed and (on is None or re.search(f"(> ●|╔═ >) {on} ", rows[at[on]])):
             return
         assert time.monotonic() < deadline, f"{names}, cursor on {on}:\n" + "\n".join(rows)
+        time.sleep(0.05)
+
+
+def found(d, name):
+    """The line of Find's match for 1 Live's row `name`."""
+    return next((i for i, row in enumerate(d.screen()) if re.search(f"Live › (● )?{name}", row)), -1)
+
+
+def chosen(d, name):
+    deadline = time.monotonic() + 5
+    while not re.search(f"> Live › (● )?{name}", "\n".join(d.screen())):
+        assert time.monotonic() < deadline, f"{name} isn't chosen:\n" + "\n".join(d.screen())
         time.sleep(0.05)
 
 
@@ -84,6 +96,26 @@ def main():
         say(d, alpha="needs-input", bravo="idle")
         order(d, "alpha", "bravo", on="bravo")
         print("ok: another tab and back: bravo had moved up, and the cursor was on it; Enter offered bravo")
+        # v9 ticket 203: the order changes while Find is open. alpha asks, bravo is chosen.
+        d.type("2")
+        d.wait("Learn controls")
+        for key in "/live usr":  # their folder: the three agents
+            d.type("space" if key == " " else key)
+        chosen(d, "alpha")
+        d.type("down")
+        chosen(d, "bravo")
+        say(d, alpha="idle", bravo="needs-input")
+        deadline = time.monotonic() + 10
+        while not (at := [found(d, n) for n in ("bravo", "alpha")]) == sorted(at):
+            assert time.monotonic() < deadline, "\n".join(d.screen())
+            time.sleep(0.05)
+        chosen(d, "bravo")
+        d.type("enter")
+        order(d, "bravo", "alpha", on="bravo")
+        offers(d, "bravo")
+        say(d, alpha="needs-input", bravo="idle")
+        order(d, "alpha", "bravo", on="bravo")
+        print("ok: Find: bravo moved up while it was chosen, and stayed chosen; Enter put the cursor on bravo")
         mark = d.mark()
         say(d, bravo="needs-input")
         d.wait("3 Agents ●2", since=mark)  # Focus lists it once its state is read
