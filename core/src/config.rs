@@ -196,6 +196,7 @@ pub fn peek(path: &Path) -> Result<Config> {
 
 /// Apply each file that exists onto `config`, checking the whole config after each.
 fn read_files(dir: &Path, mut config: Config) -> Result<Config> {
+    config.loaded = Loaded(Some(saves_in(dir))); // before reading: never newer than what is read
     let unfinished = Unfinished::read(dir)?;
     for file in FILES {
         read_file(dir, file, unfinished.as_ref(), &mut config)?;
@@ -337,6 +338,8 @@ fn save_with(
     history: Option<&Renames>,
 ) -> Result<()> {
     let dir = folder(path)?;
+    let without = without_used(dir, config).map_err(|e| format!("validation: {e}"))?;
+    let config = without.as_ref().unwrap_or(config);
     // The whole config is checked with every rule before any file is written.
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
     mappings::refuse_app_server_paste(config, Some(path))
@@ -413,12 +416,65 @@ fn known(dir: &Path) {
 static SAVES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 pub fn saves(path: &Path) -> u64 {
-    let Ok(dir) = folder(path) else { return 0 };
+    folder(path).map_or(0, saves_in)
+}
+fn saves_in(dir: &Path) -> u64 {
     SAVES
         .lock()
         .ok()
         .and_then(|s| s.get(dir).copied())
         .unwrap_or(0)
+}
+/// v9 ticket 205: how many saves there were when a config was read from its folder; None: it was
+/// made some other way. Two configs that differ only in this are equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Loaded(Option<u64>);
+impl PartialEq for Loaded {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Loaded {}
+/// A single-use prompt used up in this process: the number of saves once it was, its name and
+/// what used it until then.
+type UsedUp = (u64, String, Vec<String>);
+/// Per config folder. Another process's are refused with its save.
+static USED: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<UsedUp>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+fn uses(config: &Config, prompt: &str) -> Vec<String> {
+    mappings::uses_of(config, None, &|a| a.prompt_files().contains(&prompt))
+}
+/// `prompts` of `before` were sent, saved without and moved to Done. A menu may still hold a
+/// config from before that: its save doesn't bring them back.
+pub fn used_up(path: &Path, before: &Config, prompts: &[&str]) {
+    if let (Ok(dir), Ok(mut used)) = (folder(path), USED.lock()) {
+        let now = saves_in(dir);
+        let used = used.entry(dir.to_path_buf()).or_default();
+        used.extend((prompts.iter()).map(|name| (now, (*name).to_owned(), uses(before, name))));
+    }
+}
+/// `config` without the prompts used up since it was loaded; None: there are none. One that the
+/// change itself uses somewhere new is refused: dropping it would report a change that isn't there.
+fn without_used(dir: &Path, config: &Config) -> Result<Option<Config>> {
+    let Some(loaded) = config.loaded.0 else {
+        return Ok(None);
+    };
+    let used = USED.lock().map_err(|_| "file I/O: config lock poisoned")?;
+    let mut since = Vec::new();
+    for (_, name, before) in (used.get(dir).into_iter().flatten()).filter(|(at, ..)| *at > loaded) {
+        if uses(config, name).iter().any(|own| !before.contains(own)) {
+            return Err(
+                format!("prompt {name} was used up meanwhile; nothing saved, try again").into(),
+            );
+        }
+        since.push(&**name);
+    }
+    if since.is_empty() {
+        return Ok(None);
+    }
+    let mut config = config.clone();
+    config.forget_prompts(&since)?;
+    Ok(Some(config))
 }
 /// v7.9 ticket 97: the config on disk is exactly what this process last saved there (ticket
 /// 173: or first loaded), so no other process has changed it since.

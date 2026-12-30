@@ -564,3 +564,127 @@ fn a_menu_changes_only_its_own_part_of_what_was_saved_meanwhile() {
     assert!(crate::projects::current(&path, &now).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 205: menus that save the config they loaded before asking. The save itself keeps the
+/// prompt used up.
+#[test]
+fn any_menu_that_saves_what_it_loaded_keeps_a_sent_prompt_used_up() {
+    type Menu = fn(&mut Terminal, &Path) -> Result<()>;
+    type Saved = fn(&mappings::Config) -> String;
+    type Case = (&'static str, &'static [Key], &'static [Key], Menu, Saved);
+    let mut config = config();
+    config.tmux_app = Some("a.desktop".into());
+    config.tmux_popup = true;
+    config.prompt_categories = vec![("Daily".into(), vec!["once".into()])];
+    let menus: [Case; 5] = [
+        ("dictation", &[Down], &[Enter], dictation_menu, |c| {
+            c.dictation.name().into()
+        }),
+        ("tmux-app", &[Down], &[Enter], tmux_app_menu, |c| {
+            format!("{:?}", c.tmux_app)
+        }),
+        ("tmux-popup", &[Down], &[Enter], tmux_popup_menu, |c| {
+            c.tmux_popup.to_string()
+        }),
+        (
+            "installer",
+            &[Down],
+            &[Enter, Escape],
+            installer_menu,
+            |c| format!("{:?}", c.look.agent_installer),
+        ),
+        (
+            "sources",
+            &[Enter],
+            &[Enter, Escape],
+            light_sources_menu,
+            |c| c.light_other_on.to_string(),
+        ),
+    ];
+    for (name, before, after, menu, part) in menus {
+        let saved = pressed_in(name, &config, before, after, menu);
+        assert_ne!(part(&saved), part(&config), "{name}: its own change");
+        let none: &[String] = &[];
+        assert_eq!(saved.prompt_categories[0].1, none, "{name}");
+    }
+
+    // The MIDI device, whose list a script gives.
+    config.midi_devices = vec!["Other pads".into()];
+    let (dir, path) = folder("midi", &config);
+    let used = |now: &mut mappings::Config| now.forget_prompts(&["once"]).unwrap();
+    let mut ui = Script {
+        keys: [Down, Enter].into(),
+        change: Some({
+            let path = path.clone();
+            (
+                1,
+                Box::new(move || {
+                    let mut now = mappings::load_config(&path).unwrap();
+                    let old = now.clone();
+                    used(&mut now);
+                    mappings::save_config(&path, &now).unwrap();
+                    vibeconsole_core::config::used_up(&path, &old, &["once"]);
+                }),
+            )
+        }),
+        ..Default::default()
+    };
+    midi_device_menu(&mut ui, &path).unwrap();
+    let saved = mappings::load_config(&path).unwrap();
+    assert_eq!(saved.midi_active.as_deref(), Some("Other pads"));
+    assert!(saved.single_use.is_empty() && !sends_once(&saved));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 205: only a config loaded before the send loses the prompt.
+#[test]
+fn undo_and_a_new_prompt_with_a_used_ones_name_still_save_it() {
+    let (dir, path) = folder("again", &config());
+    let before = mappings::load_config(&path).unwrap();
+    let mut sent = before.clone();
+    sent.forget_prompts(&["once"]).unwrap();
+    mappings::save_config(&path, &sent).unwrap();
+    vibeconsole_core::config::used_up(&path, &before, &["once"]);
+    let saved = || mappings::load_config(&path).unwrap();
+
+    undo_last(&mut Script::default(), &path).unwrap();
+    assert!(
+        sends_once(&saved()) && saved().single_use == ["once"],
+        "Undo"
+    );
+    mappings::save_config(&path, &before).unwrap();
+    assert!(
+        !sends_once(&saved()) && saved().single_use.is_empty(),
+        "old"
+    );
+
+    let mut new = saved();
+    (new.mappings, new.single_use) = (config().mappings, config().single_use);
+    mappings::save_config(&path, &new).unwrap();
+    assert!(
+        sends_once(&saved()) && saved().single_use == ["once"],
+        "new"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review of v9 ticket 205: a change that itself uses the sent prompt is refused, never saved
+/// without it and called done.
+#[test]
+fn a_change_that_uses_a_prompt_sent_meanwhile_is_refused() {
+    let menu = |ui: &mut Terminal, path: &Path| {
+        let mut config = mappings::load_config(path)?;
+        let mut second = config.mappings[0].clone();
+        second.control = pad(38);
+        config.mappings.push(second);
+        choose(ui, "Install?", &strings(&["Install"]))?;
+        let error = mappings::save_config(path, &config).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "validation: prompt once was used up meanwhile; nothing saved, try again"
+        );
+        Ok(())
+    };
+    let saved = pressed_in("refused", &config(), &[], &[Enter], menu);
+    assert!(saved.mappings.is_empty());
+}

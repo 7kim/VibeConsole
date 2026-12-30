@@ -998,6 +998,8 @@ pub struct Config {
     pub favourites: Vec<String>,
     /// v7.9 ticket 15 (mappings.json v14): prompts sent once, then moved to Done.
     pub single_use: Vec<String>,
+    /// v9 ticket 205: after how many saves it was loaded; never written.
+    pub loaded: crate::config::Loaded,
     /// v9 ticket 26 (mappings.json v24): the user's prompt categories in their order, each
     /// with its prompts by name; a prompt in none is in Saved prompts.
     pub prompt_categories: Vec<(String, Vec<String>)>,
@@ -1923,6 +1925,16 @@ impl Config {
         for (_, steps) in &mut self.step_sequences {
             own_steps(steps);
         }
+    }
+    /// v7.9 ticket 15: the mark, category (v9 ticket 26), project and every use of prompts `used`
+    /// go; the controls that sent them are cleared.
+    pub fn forget_prompts(&mut self, used: &[&str]) -> Result<()> {
+        self.single_use.retain(|n| !used.contains(&&**n));
+        for (_, prompts) in &mut self.prompt_categories {
+            prompts.retain(|p| !used.contains(&&**p));
+        }
+        self.prompt_projects.retain(|p, _| !used.contains(&&**p));
+        clear_uses(self, &|a| a.prompt_files().iter().any(|f| used.contains(f)))
     }
     /// Whatever goes to tmux window `from` goes to `to`: every control and step, and its star.
     pub fn rename_window(&mut self, from: &str, to: &str) {
@@ -3745,6 +3757,7 @@ impl Config {
             lock: None,
             favourites: Vec::new(),
             single_use: Vec::new(),
+            loaded: Default::default(),
             prompt_categories: Vec::new(),
             sequences: Vec::new(),
             step_sequences: Vec::new(),

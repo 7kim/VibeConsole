@@ -5375,15 +5375,8 @@ impl Terminal {
                 let _ = std::fs::remove_dir(made);
             }
         };
-        config
-            .single_use
-            .retain(|n| used.iter().all(|(u, _)| u != n));
-        // v9 ticket 26: it leaves its category too, so a restored one is in Saved prompts.
-        for (_, prompts) in &mut config.prompt_categories {
-            prompts.retain(|p| used.iter().all(|(u, _)| u != p));
-        }
-        (config.prompt_projects).retain(|p, _| used.iter().all(|(u, _)| u != p));
-        let saved = mappings::clear_uses(&mut config, &names)
+        let prompts = used.iter().map(|(file, _)| *file).collect::<Vec<_>>();
+        let saved = (config.forget_prompts(&prompts))
             .map_err(stage(Stage::Validation))
             .and_then(|()| {
                 mappings::save_config(&self.path, &config).map_err(stage(Stage::ConfigSave))
@@ -5424,6 +5417,7 @@ impl Terminal {
                 });
             }
         }
+        vibeconsole_core::config::used_up(&self.path, &old, &prompts);
         // Review of tickets 15 and 269: a saved prompt sequence that lost a prompt goes on
         // from where each place was, never from its first prompt again (no replay).
         for (name, steps) in &old.sequences {

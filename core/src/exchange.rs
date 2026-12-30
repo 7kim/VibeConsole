@@ -1247,6 +1247,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         lock,
         favourites,
         single_use: Vec::new(),
+        loaded: Default::default(),
         prompt_categories: Vec::new(),
         sequences,
         step_sequences: Vec::new(), // the TSV never held them
