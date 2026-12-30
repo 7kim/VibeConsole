@@ -286,3 +286,281 @@ fn a_prompt_sent_during_an_orca_question_stays_used_up() {
     assert!(screens.contains("changed meanwhile"), "{screens}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 204: the send, simulated just before `keys` number `at` is read, then the rest of the
+/// menu. The prompt is still used up at the end; what was saved and `menu`'s result are returned.
+fn sent_in<T>(
+    config: &mappings::Config,
+    path: &Path,
+    keys: Vec<Key>,
+    at: usize,
+    set_up: impl FnOnce(&mut Script),
+    menu: impl FnOnce(&mut Script, &Path) -> T,
+) -> (mappings::Config, T) {
+    mappings::save_config(path, config).unwrap();
+    let other = path.to_owned();
+    let mut ui = Script {
+        change: Some((
+            at,
+            Box::new(move || {
+                let mut now = mappings::load_config(&other).unwrap();
+                now.single_use.clear();
+                now.mappings.clear();
+                mappings::save_config(&other, &now).unwrap();
+            }),
+        )),
+        keys: keys.into(),
+        ..Default::default()
+    };
+    set_up(&mut ui);
+    let result = menu(&mut ui, path);
+    let screens = ui.screens.join("\n---\n");
+    assert!(ui.keys.is_empty() && ui.change.is_none(), "{screens}");
+    assert!(!screens.contains("Not saved"), "{screens}");
+    let saved = mappings::load_config(path).unwrap();
+    assert_eq!(saved.single_use, [""; 0], "the mark came back: {screens}");
+    assert!(!sends_once(&saved), "the pad came back: {screens}");
+    (saved, result)
+}
+
+#[test]
+fn a_prompt_sent_during_status_light_patterns_stays_used_up() {
+    let config = config();
+    let (dir, path) = folder("lights", &config);
+    let sent = |keys: &[Key], at, menu: fn(&mut Script, &Path) -> Result<()>| {
+        let (saved, result) = sent_in(&config, &path, keys.to_vec(), at, |_| (), menu);
+        result.unwrap();
+        saved
+    };
+    let patterns = |ui: &mut Script, path: &Path| setting(ui, path, 5);
+    // The first state › its tempo › its octave.
+    let saved = sent(
+        &[Down, Enter, Down, Enter, Down, Enter, Escape],
+        5,
+        patterns,
+    );
+    assert_ne!(saved.light_patterns, config.light_patterns);
+    assert_eq!(saved.device_lights, config.device_lights);
+    // MPK lights, turned over while the list itself was open.
+    let saved = sent(&[&[Down; 7][..], &[Enter, Escape]].concat(), 7, patterns);
+    assert_ne!(saved.device_lights.on, config.device_lights.on);
+    // Each device follows › the first › claude.
+    let saved = sent(&[Enter, Down, Enter, Escape], 2, |ui, path| {
+        follows_menu(ui, path)
+    });
+    assert_eq!(saved.device_lights.follows[0].as_deref(), Some("claude"));
+    let saved = sent(&[Up, Enter], 1, stale_after_entry);
+    assert_eq!(saved.stale_after_minutes, config.stale_after_minutes + 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_prompt_sent_during_a_projects_menu_stays_used_up() {
+    use vibeconsole_core::projects::{Device, Project};
+    let mut config = config();
+    let (dir, path) = folder("projects", &config);
+    let at = |name: &str| dir.join(name).display().to_string();
+    for name in ["api/x", "site", "new"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let mut api = Project::new("api", &at("api"));
+    (api.light, api.colour) = (Some(2), Some([1, 2, 3]));
+    config.projects = vec![api, Project::new("site", &at("site"))];
+    // The first project › its row › `then`, the send just before the last of those.
+    let edit = |row: usize, then: &[Key], out: &[Key]| {
+        let keys = [&[Enter][..], &vec![Down; row], &[Enter], then, out].concat();
+        let send = 1 + row + then.len();
+        let menu = |ui: &mut Script, path: &Path| projects_menu(ui, path);
+        let (saved, result) = sent_in(&config, &path, keys, send, |_| (), menu);
+        result.unwrap();
+        saved
+    };
+    let out = [Escape, Escape];
+    let saved = edit(1, &[typed("-2"), vec![Enter]].concat(), &out);
+    assert_eq!(saved.projects[0].name, "api-2");
+    let saved = edit(2, &[typed("/x"), vec![Enter]].concat(), &out);
+    assert_eq!(saved.projects[0].folder, at("api/x"));
+    let saved = edit(3, &[Enter], &out);
+    assert_eq!(saved.projects[0].light, None);
+    let saved = edit(4, &[Enter], &out);
+    assert_eq!(saved.projects[0].colour, None);
+    let saved = edit(5, &[Down, Enter], &out);
+    assert_eq!(saved.program_of(Device::Akai, "api"), Some(1));
+    let saved = edit(8, &[Down, Enter], &[Escape]);
+    assert_eq!(saved.projects.len(), 1);
+    assert_eq!(saved.projects[0].name, "site");
+
+    // Add project, then the question before an Ask: a known project, and another folder.
+    let add = [typed(&at("new")), vec![Enter]].concat();
+    let keys = [&[Down, Down, Enter][..], &add, &[Escape]].concat();
+    let send = keys.len() - 2;
+    let menu = |ui: &mut Script, path: &Path| projects_menu(ui, path);
+    let (saved, result) = sent_in(&config, &path, keys, send, |_| (), menu);
+    result.unwrap();
+    assert_eq!(saved.projects.len(), 3);
+    assert_eq!(saved.projects[2].folder, at("new"));
+    for (keys, projects) in [
+        (vec![Down, Enter], 2),
+        ([&[Down, Down, Down, Enter][..], &add].concat(), 3),
+    ] {
+        let send = keys.len() - 1;
+        crate::projects::set_current(&path, None).unwrap();
+        let menu = |ui: &mut Script, path: &Path| ask_where(ui, path);
+        let (saved, on) = sent_in(&config, &path, keys, send, |_| (), menu);
+        assert!(on.unwrap());
+        assert_eq!(saved.projects.len(), projects);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_prompt_sent_during_ask_to_set_up_agents_stays_used_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = config();
+    let (dir, path) = folder("set-up", &config);
+    let (bin, home) = (dir.join("bin"), dir.join("home"));
+    std::fs::create_dir_all(home.join("proj/.git")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("claude"), "").unwrap();
+    let runs = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("claude"), runs).unwrap();
+    let proj = home.join("proj").display().to_string();
+    let set_up = |ui: &mut Script| {
+        ui.claude = format!("agent\tapi\tclaude\t{proj}\t2\nagent-dir\t{proj}\n");
+        ui.lookup = (bin.display().to_string(), Some(home.clone()), None);
+    };
+    let ask = |ui: &mut Script, path: &Path| ask_for(ui, path, AskKind::SetupAgents);
+    // Nothing about them › Save.
+    let (saved, result) = sent_in(&config, &path, vec![Enter, Down, Enter], 2, set_up, ask);
+    result.unwrap();
+    assert_eq!(saved.agent_dir.as_deref(), Some(&*proj));
+    assert_eq!(saved.agents.len(), 2);
+
+    // An agent api added while the preview was open: the preview is no longer true.
+    mappings::save_config(&path, &config).unwrap();
+    let other = path.clone();
+    let mut ui = Script {
+        change: Some((
+            2,
+            Box::new(move || {
+                let mut now = mappings::load_config(&other).unwrap();
+                let api = mappings::Agent::new("api", "claude", "api").unwrap();
+                now.agents.push(api);
+                mappings::save_config(&other, &now).unwrap();
+            }),
+        )),
+        keys: [Enter, Down, Enter].into(),
+        ..Default::default()
+    };
+    set_up(&mut ui);
+    let error = ask(&mut ui, &path).unwrap_err().to_string();
+    assert!(error.contains("changed meanwhile"), "{error}");
+    let saved = mappings::load_config(&path).unwrap();
+    assert_eq!((saved.agents.len(), saved.agent_dir), (2, None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 204: another save, `change`, lands just before `keys` number `at` is read. What was
+/// saved in the end, `menu`'s result and what was shown.
+fn changed_in<T>(
+    config: &mappings::Config,
+    path: &Path,
+    (keys, at): (&[Key], usize),
+    change: fn(&mut mappings::Config),
+    menu: impl FnOnce(&mut Script, &Path) -> T,
+) -> (mappings::Config, T, String) {
+    mappings::save_config(path, config).unwrap();
+    let other = path.to_owned();
+    let mut ui = Script {
+        change: Some((
+            at,
+            Box::new(move || {
+                let mut now = mappings::load_config(&other).unwrap();
+                change(&mut now);
+                mappings::save_config(&other, &now).unwrap();
+            }),
+        )),
+        keys: keys.to_vec().into(),
+        ..Default::default()
+    };
+    let result = menu(&mut ui, path);
+    let screens = ui.screens.join("\n---\n");
+    assert!(ui.keys.is_empty() && ui.change.is_none(), "{screens}");
+    let saved = mappings::load_config(path).unwrap();
+    (saved, result, screens)
+}
+
+#[test]
+fn a_menu_changes_only_its_own_part_of_what_was_saved_meanwhile() {
+    use vibeconsole_core::projects::{Device, Project};
+    let mut config = config();
+    let (dir, path) = folder("own-part", &config);
+    for name in ["api", "site"] {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.display().to_string();
+        config.projects.push(Project::new(name, &folder));
+    }
+    config.projects[0].colour = Some([1, 2, 3]);
+    config.device_lights.follows[0] = Some("claude".into());
+    let projects = |ui: &mut Script, path: &Path| projects_menu(ui, path);
+    let row = |row: usize| [&[Enter][..], &vec![Down; row], &[Enter]].concat();
+
+    // A project's colour, while its light and a program are given elsewhere.
+    let keys = [&row(4)[..], &[Enter, Escape, Escape]].concat();
+    let elsewhere = |now: &mut mappings::Config| {
+        now.projects[0].light = Some(3);
+        now.program_projects[Device::Akai as usize][2] = Some("site".into());
+    };
+    let (saved, result, _) = changed_in(&config, &path, (&keys, 6), elsewhere, projects);
+    result.unwrap();
+    let api = &saved.projects[0];
+    assert_eq!((api.colour, api.light), (None, Some(3)));
+    assert_eq!(saved.program_of(Device::Akai, "site"), Some(3));
+    // Its program, while another project takes that one.
+    let keys = [
+        &row(5)[..],
+        &[Down, Down, Down, Enter, Enter, Escape, Escape],
+    ]
+    .concat();
+    let (saved, result, screens) = changed_in(&config, &path, (&keys, 10), elsewhere, projects);
+    result.unwrap();
+    assert!(screens.contains("belongs to project site"), "{screens}");
+    assert_eq!(saved.program_of(Device::Akai, "site"), Some(3));
+    assert_eq!(saved.program_of(Device::Akai, "api"), None);
+    // Delete, while an agent is put in it.
+    let keys = [&row(8)[..], &[Down, Enter, Enter, Escape, Escape]].concat();
+    let uses = |now: &mut mappings::Config| now.agents[0].project = Some("api".into());
+    let (saved, result, screens) = changed_in(&config, &path, (&keys, 11), uses, projects);
+    result.unwrap();
+    assert!(screens.contains("api is used by agent claude"), "{screens}");
+    assert_eq!(saved.projects.len(), 2);
+
+    // A tempo, and what a device follows, while the agent it follows is renamed.
+    let renamed = |now: &mut mappings::Config| {
+        now.rename_agent("claude", "core");
+        now.agents[0].name = "core".into();
+    };
+    let keys = [Down, Enter, Down, Enter, Down, Enter, Escape];
+    let patterns = |ui: &mut Script, path: &Path| setting(ui, path, 5);
+    let (saved, result, _) = changed_in(&config, &path, (&keys, 5), renamed, patterns);
+    result.unwrap();
+    assert_ne!(saved.light_patterns, config.light_patterns);
+    assert_eq!(saved.device_lights.follows[0].as_deref(), Some("core"));
+    let follows = |ui: &mut Script, path: &Path| follows_menu(ui, path);
+    let keys = [Down, Enter, Down, Enter];
+    let (saved, result, _) = changed_in(&config, &path, (&keys, 3), renamed, follows);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("agent claude is gone"), "{error}");
+    assert_eq!(saved.device_lights.follows[1], None);
+
+    // The project an Ask is for, renamed.
+    let renamed = |now: &mut mappings::Config| now.rename_project("api", "shop");
+    let ask = |ui: &mut Script, path: &Path| ask_where(ui, path);
+    let (_, result, _) = changed_in(&config, &path, (&[Down, Enter], 1), renamed, ask);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("project api is gone"), "{error}");
+    let now = mappings::load_config(&path).unwrap();
+    assert!(crate::projects::current(&path, &now).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -77,15 +77,17 @@ fn pick_project(
     if let Some(project) = config.projects.get(row - 1) {
         return Ok(Some(Some(project.name.clone())));
     }
-    Ok(new_folder(ui, config)?.map(Some))
+    let folder = new_folder(ui, config)?;
+    Ok(folder.map(|folder| Some(config.adopt_folder(&folder))))
 }
-fn new_folder(ui: &mut impl Ui, config: &mut mappings::Config) -> Result<Option<String>> {
+/// A folder that is there, as typed.
+fn new_folder(ui: &mut impl Ui, config: &mappings::Config) -> Result<Option<String>> {
     let title = "Project folder (absolute path or ${NAME})";
     let Some(folder) = text_entry(ui, title, "")? else {
         return Ok(None);
     };
     existing_directory(folder.trim(), config)?;
-    Ok(Some(config.adopt_folder(folder.trim())))
+    Ok(Some(folder.trim().to_owned()))
 }
 /// The folder an agent works in, as typed or its project's; "" is the Settings default.
 pub(super) fn agent_folder_entry(
@@ -111,7 +113,7 @@ pub(super) fn agent_folder_entry(
 /// 3 Agents › Projects.
 pub(super) fn projects_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
-        let mut config = mappings::load_config(path)?;
+        let config = mappings::load_config(path)?;
         let now = current(path, &config).map(|p| p.name.clone());
         let mut rows = (config.projects.iter())
             .map(|p| {
@@ -134,8 +136,13 @@ pub(super) fn projects_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         };
         let result = match config.projects.get(row).map(|p| p.name.clone()) {
             Some(name) => project_menu(ui, path, name),
-            None => new_folder(ui, &mut config).and_then(|made| match made {
-                Some(_) => mappings::save_config(path, &config),
+            None => new_folder(ui, &config).and_then(|folder| match folder {
+                Some(folder) => {
+                    // As saved now: a pad may have saved while this asked.
+                    let mut now = mappings::load_config(path)?;
+                    now.adopt_folder(&folder);
+                    mappings::save_config(path, &now)
+                }
                 None => Ok(()),
             }),
         };
@@ -146,8 +153,7 @@ pub(super) fn projects_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 }
 fn project_menu(ui: &mut impl Ui, path: &Path, mut name: String) -> Result<()> {
     loop {
-        let before = mappings::load_config(path)?;
-        let mut config = before.clone();
+        let mut config = mappings::load_config(path)?;
         let is_current = current(path, &config).is_some_and(|p| p.name == name);
         let Some(at) = config.projects.iter().position(|p| p.name == name) else {
             return Err(format!("project {name} is gone; reopen Projects").into());
@@ -197,7 +203,6 @@ fn project_menu(ui: &mut impl Ui, path: &Path, mut name: String) -> Result<()> {
                     if config.project(&new).is_some() {
                         return Err(format!("validation: a project is called {new} already").into());
                     }
-                    config.rename_project(&name, &new);
                     renamed = Some(new);
                 }
                 2 => {
@@ -243,6 +248,7 @@ fn project_menu(ui: &mut impl Ui, path: &Path, mut name: String) -> Result<()> {
                     let Some(pick) = choose_saved(ui, &title, programs, Some(saved.into()))? else {
                         return Ok(());
                     };
+                    config = mappings::load_config(path)?; // another may have taken it meanwhile
                     let slots = &mut config.program_projects[device as usize];
                     for slot in slots.iter_mut() {
                         slot.take_if(|p| *p == name);
@@ -268,13 +274,17 @@ fn project_menu(ui: &mut impl Ui, path: &Path, mut name: String) -> Result<()> {
                     if question(ui, &ask, &strings(&["Cancel", "Delete"]))? != Some(1) {
                         return Ok(());
                     }
-                    config.remove_project(&name);
                 }
                 _ => return Ok(()),
             }
+            // Into the config as saved now: a pad may have saved while this asked.
+            let before = mappings::load_config(path)?;
+            let mut now = before.clone();
+            let own = (now.projects.iter_mut().find(|p| p.name == name))
+                .ok_or_else(|| format!("project {name} is gone; reopen Projects"))?;
             if let Some(new) = &renamed {
-                let unread =
-                    vibeconsole_core::config::save_project_rename(path, &config, &name, new)?;
+                now.rename_project(&name, new);
+                let unread = vibeconsole_core::config::save_project_rename(path, &now, &name, new)?;
                 if !unread.is_empty() {
                     let kept = unread.join(", ");
                     let title =
@@ -283,11 +293,23 @@ fn project_menu(ui: &mut impl Ui, path: &Path, mut name: String) -> Result<()> {
                 }
                 return Ok(());
             }
-            if row == 2 {
-                // Its Orca agents' folders are checked, and their chosen sessions forgotten.
-                return save_changed_agent_folders(ui, path, &before, config).map(drop);
+            match row {
+                2 => {
+                    own.folder.clone_from(&config.projects[at].folder);
+                    // Its Orca agents' folders are checked, and their chosen sessions forgotten.
+                    return save_changed_agent_folders(ui, path, &before, now).map(drop);
+                }
+                3 => own.light = config.projects[at].light,
+                4 => own.colour = config.projects[at].colour,
+                8 => {
+                    if let Some(used) = used_by(&now, &name) {
+                        return Err(format!("validation: project {name} is used by {used}").into());
+                    }
+                    now.remove_project(&name);
+                }
+                _ => now.program_projects = config.program_projects,
             }
-            mappings::save_config(path, &config)
+            mappings::save_config(path, &now)
         })();
         match (row, result) {
             (_, Err(error)) => not_saved(ui, &error)?,
@@ -365,13 +387,23 @@ pub(super) fn ask_where(ui: &mut impl Ui, path: &Path) -> Result<bool> {
         ui.set_asking(at);
         return Ok(true);
     }
+    let known = config.projects.clone();
     let title = "Where will this prompt be used?";
     let Some(name) = pick_project(ui, &mut config, title, "No project", at.as_deref())? else {
         return Ok(false);
     };
-    if config != mappings::load_config(path)? {
-        mappings::save_config(path, &config)?;
-    }
+    let mut now = mappings::load_config(path)?; // as saved now: a pad may have saved meanwhile
+    let name = match name.as_deref().and_then(|name| config.project(name)) {
+        Some(made) if config.projects != known => {
+            let name = now.adopt_folder(&made.folder);
+            mappings::save_config(path, &now)?;
+            Some(name)
+        }
+        Some(gone) if now.project(&gone.name).is_none() => {
+            return Err(format!("project {} is gone; ask again", gone.name).into());
+        }
+        _ => name,
+    };
     set_current(path, name.as_deref())?;
     ui.set_asking(name);
     Ok(true)

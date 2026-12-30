@@ -13243,7 +13243,7 @@ fn ask_setup_agents(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let request = mappings::setup_agents_request(&wish, &clis, &folders, &config);
     ui.draw("Asking your agent… this can take a minute.")?;
     let reply = ask(ui, path, AskKind::SetupAgents, &request)?;
-    let (new, words) = mappings::agent_setup_from_reply(&reply, &clis, &folders, &config)
+    let (_, words) = mappings::agent_setup_from_reply(&reply, &clis, &folders, &config)
         .map_err(|e| format!("the reply: {e}; nothing saved"))?;
     if question(
         ui,
@@ -13264,7 +13264,14 @@ fn ask_setup_agents(ui: &mut impl Ui, path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    save_changed_agent_folders(ui, path, &config, new).map(|_| ())
+    // Into the config as saved now, and only what the preview said: a pad may have saved meanwhile.
+    let now = mappings::load_config(path)?;
+    match mappings::agent_setup_from_reply(&reply, &clis, &folders, &now) {
+        Ok((new, says)) if says == words => {
+            save_changed_agent_folders(ui, path, &now, new).map(|_| ())
+        }
+        _ => Err("validation: your agents changed meanwhile; nothing saved, ask again".into()),
+    }
 }
 /// v7.7 ticket 169: Ask for a prompt: what it's for, up to three questions from the agent
 /// (each answered in a text entry), then the prompt it writes; Name it opens it in the prompt box
@@ -15861,7 +15868,7 @@ fn test_lights(ui: &mut impl Ui, d: &crate::status::DevicePatterns) -> Result<()
 /// agent from the Agents list, whatever hosts it; saved atomically.
 fn follows_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
-        let mut config = mappings::load_config(path)?;
+        let config = mappings::load_config(path)?;
         let rows = (crate::status::FOLLOWERS
             .iter()
             .zip(&config.device_lights.follows))
@@ -15896,9 +15903,14 @@ fn follows_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         else {
             continue;
         };
-        config.device_lights.follows[device] =
-            pick.checked_sub(1).map(|i| config.agents[i].name.clone());
-        mappings::save_config(path, &config)?;
+        // As saved now: a pad may have saved while this asked.
+        let mut now = mappings::load_config(path)?;
+        let name = pick.checked_sub(1).map(|i| config.agents[i].name.clone());
+        if let Some(gone) = (name.iter()).find(|name| now.agents.iter().all(|a| a.name != **name)) {
+            return Err(format!("validation: agent {gone} is gone; nothing saved").into());
+        }
+        now.device_lights.follows[device] = name;
+        mappings::save_config(path, &now)?;
     }
 }
 /// v9 ticket 13: how old an unconfirmed agent's last report may be.
@@ -15913,6 +15925,7 @@ fn stale_after_entry(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let Some(minutes) = number(ui, &title, now.into(), min.into(), max.into())? else {
         return Ok(());
     };
+    config = mappings::load_config(path)?; // a pad may have saved while this asked
     config.stale_after_minutes = minutes.try_into()?;
     mappings::save_config(path, &config)
 }
@@ -16180,7 +16193,12 @@ fn light_patterns_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     config.light_patterns.slow = bpm.try_into()?;
                 }
             }
-            mappings::save_config(path, &config)
+            // Into the config as saved now: a pad may have saved while this asked.
+            let mut now = mappings::load_config(path)?;
+            // Whom a device follows has its own menu, and a renamed agent may have changed it.
+            config.device_lights.follows = now.device_lights.follows;
+            (now.light_patterns, now.device_lights) = (config.light_patterns, config.device_lights);
+            mappings::save_config(path, &now)
         })();
         if let Err(error) = result {
             not_saved(ui, &error)?;
