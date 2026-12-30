@@ -14,6 +14,7 @@ mod page_data;
 mod page_rows;
 mod passwords;
 mod practice;
+mod profile_files;
 mod projects;
 mod prompts;
 mod refresh;
@@ -47,6 +48,7 @@ use dictation::{check, dictation_health, dictation_menu, shortcut_menu};
 use history::*;
 use once::*;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
+use profile_files::{delete_profile, export_profile};
 use projects::*;
 use prompts::*;
 use refresh::Refresh;
@@ -14092,28 +14094,9 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
             {
                 return Ok(());
             }
-            let mut config = mappings::load_config(path)?;
-            config.profiles.retain(|p| p.name != name);
-            mappings::save_config(path, &config)
+            delete_profile(path, name)
         }
-        Some(3) => {
-            let config = mappings::load_config(path)?;
-            let text = vibeconsole_core::exchange::export_profile(
-                config
-                    .profile(name)
-                    .ok_or("validation: this profile no longer exists")?,
-            )?;
-            let dir = beside(path, "profiles");
-            std::fs::create_dir_all(&dir).map_err(stage(Stage::FileIo))?;
-            let file = dir.join(mappings::profile_file_name(name));
-            crate::actions::write_atomic(&file, &text).map_err(stage(Stage::FileIo))?;
-            choose(
-                ui,
-                &format!("Exported to {}", file.display()),
-                &strings(&["Back"]),
-            )?;
-            Ok(())
-        }
+        Some(3) => export_profile(ui, path, name),
         _ => Ok(()),
     }
 }
