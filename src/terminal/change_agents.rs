@@ -31,6 +31,21 @@ fn preview(
         Ok(Some(warned)) => choose(ui, &warned, &strings(&["Back"])).map(|_| ()),
     }
 }
+/// Retry the whole proposed save after each replacement. Back returns false without saving.
+/// Refused when a pad saved while a replacement was asked: `next` would undo that save.
+pub(super) fn save_changed_agent_folders(
+    ui: &mut impl Ui,
+    path: &Path,
+    current: &mappings::Config,
+    next: mappings::Config,
+) -> Result<bool> {
+    let seen = saves(path);
+    let save = &mut |next: &_| match saves(path) == seen {
+        true => mappings::save_config(path, next),
+        false => Err("validation: the saved configuration changed meanwhile; try again".into()),
+    };
+    save_with_agent_folders(ui, current, next, save)
+}
 /// 3 Agents › Remove, and 0 AI's: what names the agent, then what becomes of that.
 pub(super) fn remove(ui: &mut impl Ui, path: &Path, name: &str, sent: &str) -> Result<()> {
     let seen = saves(path);
