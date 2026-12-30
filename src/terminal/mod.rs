@@ -3055,6 +3055,7 @@ impl Terminal {
         self.follow_tmux_agents();
         self.agents
             .settle(&hosted, &self.lights, |name| self.refresh.tmux_there(name)); // v9 ticket 13: after the tmux checks
+        self.tell_causes();
         self.follow_project_sends();
         self.close_finished();
         // v7.7 tickets 161, 164: needs you → anything else is an answer, with its wait.

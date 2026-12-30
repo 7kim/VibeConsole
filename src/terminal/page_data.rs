@@ -76,6 +76,18 @@ impl Terminal {
         {
             self.notice = notice;
         }
+        self.tell_causes();
+    }
+    /// v9 ticket 201: what is wrong with each agent, for its row on 3 Agents.
+    pub(super) fn tell_causes(&mut self) {
+        let shown = self.tab == 2 && self.pages.needs.is_none();
+        let told = shown.then(|| self.refresh.orca_told());
+        self.pages.causes = match (told, &self.pages.view) {
+            (Some(told), Some(config)) => {
+                vibeconsole_core::why::in_rows(&mut self.agents, &self.lights, config, told)
+            }
+            _ => BTreeMap::new(),
+        };
     }
     /// v9 ticket 200: what Orca answered about 3 Agents' folders, before a frame.
     pub(super) fn follow_orca_folders(&mut self) {

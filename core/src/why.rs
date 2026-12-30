@@ -11,7 +11,7 @@ use crate::session::agents::{
 };
 use crate::session::lights::Lights;
 use crate::status::{self, AgentState, OrcaSession, TOOLS, Tool};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -74,6 +74,17 @@ impl Cause {
             Self::Unknown => "cause unknown",
         }
     }
+    /// Whether the label of `state`, beside it in the row, says the same.
+    const fn is_said_by(self, state: AgentState) -> bool {
+        match self {
+            Self::NotRunning => matches!(state, AgentState::NotRunning),
+            Self::OtherFolder => matches!(state, AgentState::OtherFolder),
+            Self::Paused => matches!(state, AgentState::Paused),
+            Self::Deleted => matches!(state, AgentState::Gone),
+            Self::OldReport => true, // `Agents::state_text` tells its age
+            _ => false,
+        }
+    }
     /// "": there is nothing to fix.
     pub const fn fix(self) -> &'static str {
         match self {
@@ -115,6 +126,8 @@ pub struct Here<'a> {
     pub hooks: &'a dyn Fn(Tool) -> String,
     /// [`there`].
     there: There<'a>,
+    /// [`refused`].
+    refused: &'a dyn Fn(&Agent) -> bool,
 }
 fn installed(program: &str) -> bool {
     match program {
@@ -134,6 +147,7 @@ impl<'a> Here<'a> {
                 _ => tool.hooks_status(),
             },
             there: Box::new(move |agent| there(agent, tmux)),
+            refused: &refused,
         }
     }
 }
@@ -183,24 +197,77 @@ pub fn now(
     }
     let row = (seen.rows.iter()).find(|r| r.host.is_some() && r.name == name);
     let row = row.cloned().unwrap_or_else(|| AgentRow::unknown(agent));
-    let why = seen.cause(agent, &row, &mut Here::of_this_computer(tmux));
-    let yet = match why.0 {
-        Cause::Fine | Cause::OwnWord | Cause::NotInstalled | Cause::Folder => false,
-        Cause::NoAnswer if refused(agent) => false,
-        Cause::NoAnswer => {
-            let since = seen.agents.silent.get(name);
-            since.is_none_or(|at| at.elapsed() < LIMIT)
-        }
-        _ => seen.behind(agent),
-    };
+    let why = seen.known_cause(agent, &row, &mut Here::of_this_computer(tmux));
     *agents = seen.agents;
-    if yet {
+    let Some(why) = why else {
         let app = agent.host.backend().text;
         return Some(format!(
             "not known yet: waiting for {app}; look again in a moment"
         ));
-    }
+    };
     (!why.0.fix().is_empty()).then(|| cause_and_fix(why))
+}
+/// v9 ticket 201: what is wrong with each agent, by its name, for its row: [`now`]'s cause where
+/// what the session knows proves it. No app is asked and no file is read: a cause that needs tmux
+/// or the hooks' files is left to the menu, as is one that isn't known. One the state's own words
+/// say isn't said again.
+pub fn in_rows(
+    agents: &mut Agents,
+    lights: &Lights,
+    config: &Config,
+    orca: OrcaTold,
+) -> BTreeMap<String, &'static str> {
+    let missing = orca.missing;
+    let mut seen = Seen::known(agents, lights, config, orca);
+    let late = config.agents.iter().filter(|agent| {
+        let host = agent.host.backend();
+        !host.workspaces && !host.bots && seen.agents.silent.contains_key(&agent.name)
+    });
+    seen.late.extend(late.map(|agent| agent.name.clone()));
+    let mut causes = BTreeMap::new();
+    for row in seen.rows.iter().filter(|row| row.host.is_some()) {
+        let Some(agent) = config.agents.iter().find(|a| a.name == row.name) else {
+            continue;
+        };
+        let unproven = Cell::new(false);
+        let mut here = Here {
+            installed: &|program| match program {
+                "orca" => !missing,
+                name => installed(name),
+            },
+            hooks: &|_| {
+                unproven.set(true);
+                String::new()
+            },
+            // Its state is what its app last said.
+            there: Box::new(|agent| match row.state {
+                _ if agent.host.backend().windows => {
+                    unproven.set(true);
+                    None
+                }
+                AgentState::NotRunning => Some(false),
+                AgentState::StatusUnknown => {
+                    unproven.set(true);
+                    None
+                }
+                _ => Some(true),
+            }),
+            refused: &|agent| match agent.host.backend().server {
+                Some(_) => row.state != AgentState::NotRunning && crate::t3::failed(&agent.name),
+                None => refused(agent),
+            },
+        };
+        let why = seen.known_cause(agent, row, &mut here);
+        drop(here);
+        let Some((cause, _)) = why.filter(|_| !unproven.get()) else {
+            continue;
+        };
+        if !cause.fix().is_empty() && cause != Cause::Unknown && !cause.is_said_by(row.state) {
+            causes.insert(agent.name.clone(), cause.words());
+        }
+    }
+    *agents = seen.agents;
+    causes
 }
 
 impl Seen {
@@ -304,13 +371,27 @@ impl Seen {
             _ => "which terminal is its own can't be told".into(),
         })
     }
+    /// [`Self::cause`]; None: not known yet, as the states are older than what it rests on.
+    fn known_cause(&self, agent: &Agent, row: &AgentRow, here: &mut Here) -> Option<Why> {
+        let why = self.cause(agent, row, here);
+        let yet = match why.0 {
+            Cause::Fine | Cause::OwnWord | Cause::NotInstalled | Cause::Folder => false,
+            Cause::NoAnswer if (here.refused)(agent) => false,
+            Cause::NoAnswer => {
+                let since = self.agents.silent.get(&agent.name);
+                since.is_none_or(|at| at.elapsed() < LIMIT)
+            }
+            _ => self.behind(agent),
+        };
+        (!yet).then_some(why)
+    }
     fn cause(&self, agent: &Agent, row: &AgentRow, here: &mut Here) -> Why {
         let host = agent.host.backend();
         let bare = |cause| (cause, String::new());
         if !host.programs.iter().any(|name| (here.installed)(name)) {
             return (Cause::NotInstalled, host.programs.join(" or "));
         }
-        if self.late.contains(&agent.name) || refused(agent) {
+        if self.late.contains(&agent.name) || (here.refused)(agent) {
             return (Cause::NoAnswer, host.text.into());
         }
         if host.bots {
@@ -583,6 +664,7 @@ mod tests {
         seen.why(Here {
             installed: &|name| name != "t3",
             hooks: &|tool| format!("{} status hooks: {hooks}", tool.name),
+            refused: &refused,
             there: Box::new(|agent| match agent.host {
                 Host::Tmux => there(agent, &mut tmux),
                 _ => open.map(|open| open.contains(&agent.name.as_str())),

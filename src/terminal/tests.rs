@@ -23297,6 +23297,10 @@ fn agents_tab_marks_orca_agents_whose_folder_orca_refuses() {
     let shown = rows(&mut ui);
     assert!(row(&shown, "on-docs").contains(mark), "{shown:?}");
     assert!(row(&shown, "docs-too").contains(mark), "{shown:?}");
+    // v9 ticket 201: after the state, which a narrow window then still shows.
+    let marked = row(&shown, "on-docs");
+    let (_, after) = marked.split_once(" · STATUS UNKNOWN").unwrap();
+    assert!(after.contains(mark), "{marked}");
     assert!(!row(&shown, "on-proj").contains(mark), "{shown:?}");
     assert!(
         !shown.iter().any(|r| r.contains("weren't checked")),

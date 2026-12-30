@@ -15,6 +15,7 @@ use crate::system::clock::local;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1520,7 +1521,10 @@ pub struct OrcaTold {
     /// The live terminals it told of; None: it gave no usable answer, or none yet.
     pub live: Option<Vec<crate::status::OrcaSession>>,
     pub bots: Option<crate::bots::Bots>,
+    /// v9 ticket 201: its command wasn't found when it was last asked.
+    pub missing: bool,
 }
+static ORCA_MISSING: AtomicBool = AtomicBool::new(false);
 /// What the last answers to [`orca_snapshot`] and [`orca_bots_snapshot`] were. Asks nothing.
 pub fn orca_told() -> OrcaTold {
     fn last<T: Clone>(cache: &OrcaCache<T>) -> (Option<Instant>, Option<T>) {
@@ -1538,6 +1542,7 @@ pub fn orca_told() -> OrcaTold {
         }
         .unwrap_or_default(),
         bots,
+        missing: ORCA_MISSING.load(Ordering::Relaxed),
     }
 }
 /// v9 ticket 103: the same, of Orca's bots. Asked only while an agent is one.
@@ -1624,7 +1629,9 @@ pub fn orca_asked(args: &[&str]) -> Option<String> {
     orca_json_within(ORCA_ASKED, args)
 }
 fn orca_json_within(seconds: &str, args: &[&str]) -> Option<String> {
-    let program = crate::actions::orca_program().ok()?;
+    let program = crate::actions::orca_program();
+    ORCA_MISSING.store(program.is_err(), Ordering::Relaxed);
+    let program = program.ok()?;
     let output = crate::program("timeout")
         .args(["--kill-after=1", seconds, &program])
         .args(args)

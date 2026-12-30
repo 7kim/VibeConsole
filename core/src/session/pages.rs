@@ -2,7 +2,7 @@
 //! these rows and reads keys; the app will list the same ones.
 
 use super::agents::{
-    AgentRow, Agents, OrcaPlace, account_lines, context_text, numbers_text, tokens_text, wait_text,
+    AgentRow, Agents, account_lines, context_text, numbers_text, tokens_text, wait_text,
 };
 use super::families::favourite_rows;
 use super::lights::Lights;
@@ -13,7 +13,7 @@ use crate::status::{AgentState, Spoken};
 use crate::usage::OfProject;
 use crate::{Control, Result, Stage, staged as stage};
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -55,6 +55,9 @@ pub struct Pages {
     /// v9 ticket 200: the question to Orca under way, one at a time, and whether its answer is
     /// still wanted (the same visit, the same folders).
     pub orca_asked: Option<(Receiver<super::gather::OrcaFolders>, bool)>,
+    /// v9 ticket 201: what is wrong with each agent, by its name (`why::in_rows`), while 3 Agents
+    /// is open.
+    pub causes: BTreeMap<String, &'static str>,
     /// v7.7 ticket 179: Start at login as the login service said when 8 System was drawn;
     /// None when it couldn't be read.
     pub login_on: Option<bool>,
@@ -136,6 +139,7 @@ impl Default for Pages {
             reporting: Default::default(),
             orca_check: None,
             orca_asked: None,
+            causes: BTreeMap::new(),
             login_on: None,
             undo_row: String::new(),
             insights: Vec::new(),
@@ -1556,10 +1560,9 @@ impl Pages {
                         .orca_check
                         .as_ref()
                         .map_or("", |check| check.mark(agent.host, directory.as_deref()));
-                    let mark = match run.agents.orca_places.get(&agent.name) {
-                        Some(OrcaPlace::Ended) => " · ⚠ its session ended",
-                        _ => mark,
-                    };
+                    // The warnings come last, so a narrow window cuts them first.
+                    let cause = self.causes.get(&agent.name);
+                    let cause = cause.map_or(String::new(), |cause| format!(" · ⚠ {cause}"));
                     let folder = match run.agents.bots.get(&agent.name) {
                         Some((bot, _)) => bot.clone().unwrap_or_else(|| "—".into()),
                         None => AgentRow {
@@ -1576,7 +1579,7 @@ impl Pages {
                     };
                     rows.push(one(
                         format!(
-                            "{} · {host} · {folder}{mark} · {}{closes}",
+                            "{} · {host} · {folder} · {}{closes}{mark}{cause}",
                             agent.name,
                             run.agents.state_text(&agent.name, state)
                         ),

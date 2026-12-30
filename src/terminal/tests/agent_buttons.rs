@@ -1093,6 +1093,7 @@ fn the_menu_tells_the_cause_and_fix_that_doctor_tells() {
         ps: Default::default(),
         live: crate::status::orca_live_sessions(&ps),
         bots: vibeconsole_core::bots::read(&list, Some(&ps)),
+        missing: false,
     };
     assert!(told.live.is_some() && told.bots.is_some());
     ui.refresh.orca_told = told.clone();
@@ -1150,6 +1151,65 @@ fn the_menu_tells_the_cause_and_fix_that_doctor_tells() {
             }
         }
     }
+    // v9 ticket 201: their rows say it too, where that needs neither tmux nor the hooks' files and
+    // the state doesn't say it already.
+    const IN_ROWS: [(&str, &str); 5] = [
+        ("wr-many", "several sessions match"),
+        ("wr-ended", "its chosen session ended"),
+        ("wr-lost", "its folder can't be used"),
+        ("wr-t3", "its app isn't installed"),
+        ("wr-rex", "its app gave no answer"),
+    ];
+    ui.tab = 2;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    ui.refresh.desktop = Some(Arc::new(move |args| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        tmux(args)
+    }));
+    let rows = |ui: &mut Terminal| {
+        ui.read_view(None);
+        (ui.tab_panes(2, 300, usize::MAX).into_iter())
+            .flat_map(|(_, entries)| entries)
+            .map(|(lines, _)| lines.concat().trim_start().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let row = |rows: &[String], name: &str| {
+        let row = rows.iter().find(|r| r.starts_with(&format!("{name} · ")));
+        row.unwrap().clone()
+    };
+    let shown = rows(&mut ui);
+    for (name, _, _, cause) in CASES {
+        let line = row(&shown, name);
+        let (_, _, state) = states.iter().find(|(n, ..)| n == name).unwrap();
+        let state = ui.agents.state_text(name, *state);
+        match IN_ROWS.iter().find(|(n, _)| *n == name) {
+            Some((_, said)) => {
+                assert_eq!(cause, Some(*said));
+                assert!(line.ends_with(&format!(" · {state} · ⚠ {said}")), "{line}");
+            }
+            None => assert!(line.ends_with(&format!(" · {state}")), "{line}"),
+        }
+    }
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "nothing is asked");
+    ui.refresh.desktop = Some(Arc::new(tmux));
+    // The name, the state and "closes when finished" come before what a narrow window cuts.
+    let closing = ui.agents.closing.clone();
+    (ui.agents.closing).insert(
+        "wr-ended".into(),
+        vibeconsole_core::session::agents::Closing::Waiting,
+    );
+    let line = row(&rows(&mut ui), "wr-ended");
+    let end = format!(" · SESSION ENDED · {CLOSES} · ⚠ its chosen session ended");
+    assert!(line.ends_with(&end), "{line}");
+    ui.agents.closing = closing;
+    ui.at_menu = true;
+    let narrow = plain_rows(&ui.screen("").render(80, 40, false)).join("\n");
+    ui.at_menu = false;
+    for (name, state) in [("wr-many", "STATUS UNKNOWN"), ("wr-ended", "SESSION ENDED")] {
+        let line = narrow.lines().find(|l| l.contains(name));
+        assert!(line.unwrap().contains(state), "{narrow}");
+    }
     assert_eq!(ui.agents.states, states, "looking changes no state");
     assert_eq!(files(), before, "and writes nothing");
     no_job(&ran);
@@ -1160,6 +1220,8 @@ fn the_menu_tells_the_cause_and_fix_that_doctor_tells() {
     });
     let shown = menu(&mut ui, 4);
     assert!(shown.contains("not known yet"), "{shown}");
+    let line = row(&rows(&mut ui), "wr-ended");
+    assert!(!line.contains('⚠'), "{line}");
     config_with(&ui.path, "wr-ended", |agent| {
         agent.session = Some("closed".into())
     });
@@ -1171,6 +1233,8 @@ fn the_menu_tells_the_cause_and_fix_that_doctor_tells() {
     for at in [1, 8] {
         let shown = menu(&mut ui, at);
         assert!(shown.contains("not known yet: waiting for orca"), "{shown}");
+        let line = row(&rows(&mut ui), CASES[at].0);
+        assert!(!line.contains('⚠'), "{line}");
         let long_ago = Instant::now() - Duration::from_secs(9);
         (ui.agents.silent).insert(CASES[at].0.into(), long_ago);
         let shown = menu(&mut ui, at);
@@ -1182,6 +1246,12 @@ fn the_menu_tells_the_cause_and_fix_that_doctor_tells() {
             line.unwrap().contains(said) && shown.contains(said),
             "{shown}"
         );
+        let line = row(&rows(&mut ui), CASES[at].0);
+        assert!(line.ends_with(" · ⚠ its app gave no answer"), "{line}");
+        ui.refresh.orca_told.missing = true;
+        let line = row(&rows(&mut ui), CASES[at].0);
+        assert!(line.ends_with(" · ⚠ its app isn't installed"), "{line}");
+        ui.refresh.orca_told.missing = false;
     }
 
     // It answers again: the states read before say nothing of it yet.

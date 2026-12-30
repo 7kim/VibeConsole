@@ -9,6 +9,7 @@ Run: uv run scripts/emulate/check-why-agent.py (VIBECONSOLE_BINARY=… for the i
 
 v9 ticket 192: then a real session on the same home: Enter on an agent in 3 Agents says the same cause and fix,
 at once, also while Rex, herdr and T3 Code (scripts that sleep) don't answer, and it writes nothing.
+v9 ticket 201: the agent's row says it too.
 v9 ticket 193: with no agent at all, Orca's terminals and bots are listed too.
 
 The home of check-needs-me.py, with more agents. No USB device, MIDI port, service, agent or Orca of yours is asked.
@@ -114,6 +115,10 @@ class Session(Drive):
         assert took < 1, took
         return took
 
+    def row(self, name):
+        """Its row in 3 Agents."""
+        return next(" ".join(line.split()) for line in self.screen() if f" {name} · " in line)
+
     def menu(self, name):
         """Its menu, how long it took to open, and closed again."""
         self.pick(name, key="")
@@ -185,6 +190,14 @@ def session(home, tool):
             assert told in shown, f"{told}\n{shown}"
             print("ok:", name, "·", told.replace(str(home), "~"))
         assert slowest < 1, slowest
+        # v9 ticket 201: the row says the cause too, where the session knows it and the state doesn't say it.
+        for name, state, cause in (("many", "STATUS UNKNOWN", "several sessions match"), ("away", "OTHER FOLDER", None),
+                                   ("asleep", "NOT RUNNING", None), ("deleted", "GONE", None), ("night", "PAUSED", None),
+                                   ("ended", "STATUS UNKNOWN", None), ("mute", "STATUS UNKNOWN", None), ("own", "WORKING", None)):
+            row = s.row(name)
+            assert state in row or name == "own", row
+            assert f"{state} · ⚠ {cause}" in row if cause else "⚠" not in row.split(state)[-1], row
+        print("ok: the rows say the cause as well:", s.row("many").strip("│ "))
         assert kept() == before and (home / "run/vibeconsole/agent-cl").read_text() == "finished\n"
         print("ok: looking wrote nothing, and the finished agent still says so")
     (home / ".config/orca/linux-orca-cli-shim/orca").write_text("#!/bin/sh\nexec sleep 60\n")
@@ -204,6 +217,7 @@ def session(home, tool):
         for name in ("own", "night"):
             shown, took = s.menu(name)
             assert "its app gave no answer: Orca · fix: open that app" in shown and took < 1, (took, shown)
+            assert "⚠ its app gave no answer" in s.row(name), s.row(name)
         print("ok: Orca silent: not known yet, then no answer, at once; a tmux that hangs is given up after a second")
 
 

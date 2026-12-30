@@ -445,6 +445,10 @@ fn polled(agent: &str, id: &str, before: Option<Instant>, seen: Seen) {
         last.insert(agent.into(), (Instant::now(), Some(seen)));
     }
 }
+/// Whether T3 Code gave no usable answer when it was last asked about `agent`. Asks nothing.
+pub(crate) fn failed(agent: &str) -> bool {
+    matches!(lock().get(agent), Some((_, Some(Seen::Unknown))))
+}
 /// T3 Code's last answer for `agent`, asked again on a background thread when old, one agent at a
 /// time, so a slow T3 never stalls the session. None: not answered yet.
 pub fn seen(agent: &str) -> Option<Seen> {
