@@ -1,9 +1,10 @@
-//! v9 ticket 194: the cursor stays on its agent when 1 Live, Focus or "What needs me?" changes order.
+//! v9 ticket 194: the cursor stays on its agent when 1 Live, Focus or "What needs me?" changes order,
+//! and is on it when you come back to 1 Live (v9 ticket 202).
 
 use super::{AgentRow, Open, Terminal, mappings};
 
 /// An agent row by its host, name and folder.
-type Whose = (Option<mappings::Host>, String, Option<String>);
+pub(super) type Whose = (Option<mappings::Host>, String, Option<String>);
 
 /// Which agent each row of the page on screen is, as the cursor counts them.
 #[derive(Default, PartialEq)]
@@ -12,6 +13,8 @@ pub(super) struct Drawn {
     page: Option<(usize, bool, bool)>,
     rows: Vec<Option<Whose>>,
 }
+/// 1 Live's own list, not Focus.
+const LIVE: Option<(usize, bool, bool)> = Some((0, false, false));
 
 impl Terminal {
     /// The agent rows behind `Open::Agent` on the page that is open.
@@ -35,19 +38,30 @@ impl Terminal {
             rows,
         }
     }
-    /// Before a frame: the cursor goes with the agent it was on in the last one. Gone, or not on
-    /// an agent: it keeps its row number.
+    /// Before a frame: the cursor goes with the agent it was on in the last one, or, back on
+    /// 1 Live, when that was left. Gone, or not on an agent: it keeps its row number. Find and
+    /// "What moved", which pick a row themselves, leave no last frame.
     pub(super) fn stay_on_agent(&mut self) {
         let now = self.rows_now();
         let before = std::mem::replace(&mut self.drawn_rows, now);
         let now = &self.drawn_rows;
+        let on = match before.page {
+            page if page == now.page => before.rows.get(self.menu),
+            Some(_) if now.page == LIVE => Some(&self.live_agent),
+            _ => None,
+        };
         // Still on it: also on the second of two rows that look the same, so ↓ gets past them.
-        if before.page == now.page
-            && let Some(on @ Some(_)) = before.rows.get(self.menu)
+        if let Some(on @ Some(_)) = on
             && now.rows.get(self.menu) != Some(on)
             && let Some(at) = now.rows.iter().position(|row| row == on)
         {
             self.menu = at;
+        }
+    }
+    /// The row is settled: on 1 Live, its agent is the one to come back to.
+    pub(super) fn keep_live_agent(&mut self) {
+        if self.drawn_rows.page == LIVE {
+            self.live_agent = self.drawn_rows.rows.get(self.menu).cloned().flatten();
         }
     }
     /// Whether the rows are still those of the last frame: a click is on what that one showed.

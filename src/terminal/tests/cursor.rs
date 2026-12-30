@@ -173,3 +173,119 @@ fn down_passes_two_sessions_that_look_the_same() {
     assert_eq!(on, ["ct-top", "ct-top", "ct-end"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 202: another tab, "What needs me?" and Focus are left again: 1 Live's cursor is on the
+/// agent it was on, wherever that is by now.
+#[test]
+fn back_on_live_the_cursor_is_on_the_agent_you_left_it_on() {
+    let key = |key: u8| Step::Key(Character(key));
+    let needs = || {
+        Step::With(Box::new(|ui: &mut Terminal| {
+            ui.what_needs_me(); // as a pad press does
+            Ok(())
+        }))
+    };
+    let ways: [(&str, Step, Vec<Step>); 5] = [
+        ("tab", key(b'2'), vec![key(b'1')]),
+        ("needs", needs(), vec![key(b'1')]),
+        ("needs-esc", needs(), vec![Step::Key(Escape), key(b'1')]),
+        ("focus", key(b'z'), vec![key(b'z')]),
+        ("focus-esc", key(b'z'), vec![Step::Key(Escape)]),
+    ];
+    for (way, leave, back) in ways {
+        let (dir, mut ui) = live(
+            &format!("cur-back-{way}"),
+            &[("cb-top", Thinking), ("cb-mine", Idle), ("cb-last", Idle)],
+        );
+        let mut steps = vec![Step::Key(Down), leave, becomes("cb-mine", NeedsInput)];
+        steps.extend(back);
+        steps.extend([Enter, Escape, Escape].map(Step::Key));
+        let screens = play(&mut ui, steps);
+        let last = screens.last().unwrap();
+        assert_eq!(on(last), "cb-mine", "{way}: {}", last.join("\n"));
+        assert!(place(last, "cb-mine") < place(last, "cb-top"), "{way}");
+        assert_eq!((ui.tab, ui.pages.focus), (0, false), "{way}");
+        let menu = screens.iter().find(|s| s.join("\n").contains("Go to it"));
+        offers(menu.unwrap_or_else(|| panic!("{way}")), "cb-mine");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Removed meanwhile: the row number counts. A row that is no agent, and other tabs' rows, stay.
+#[test]
+fn back_on_a_tab_whose_agent_is_gone_or_was_none_the_row_number_counts() {
+    let remove = Step::With(Box::new(|ui: &mut Terminal| {
+        let mut config = mappings::load_config(&ui.path).unwrap();
+        config.agents.retain(|a| a.name != "cw-gone");
+        mappings::save_config(&ui.path, &config).unwrap();
+        ui.status_at = Instant::now().checked_sub(STATUS_EVERY).unwrap();
+        Ok(())
+    }));
+    let (dir, mut ui) = live(
+        "cur-back-gone",
+        &[("cw-top", Thinking), ("cw-gone", Idle), ("cw-next", Idle)],
+    );
+    let key = |key: u8| Step::Key(Character(key));
+    let screens = play(
+        &mut ui,
+        vec![
+            Step::Key(Down),
+            key(b'2'),
+            Step::Key(Down),
+            remove,
+            key(b'1'),
+            Step::Key(Down), // past the last agent
+            key(b'2'),
+            becomes("cw-next", NeedsInput),
+            key(b'1'),
+            Step::Key(Escape),
+        ],
+    );
+    let on = screens.iter().map(|s| on(s)).collect::<Vec<_>>();
+    assert_eq!(on[1], "cw-gone");
+    assert_eq!(on[3], "/list");
+    let live = on.iter().rposition(|row| *row == "cw-next").unwrap();
+    assert!(live > 3, "{on:?}");
+    let (none, other) = (on[live + 1], on[live + 2]);
+    assert!(!none.starts_with("cw-") && !none.is_empty(), "{on:?}");
+    assert_eq!(other, "/list", "{on:?}");
+    assert_eq!(*on.last().unwrap(), none, "{on:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Find picks a row itself: the agent 1 Live was left on doesn't pull the cursor back.
+#[test]
+fn find_puts_the_cursor_on_the_row_it_picked_on_live() {
+    let (dir, mut ui) = live("cur-find", &[("cd-mine", Thinking), ("cd-other", Idle)]);
+    let mut steps = vec![Step::Key(Down), Step::Key(Up), Step::Key(Character(b'2'))];
+    steps.extend("/live cd-other".bytes().map(|b| match b {
+        b' ' => Step::Key(Space),
+        b => Step::Key(Character(b)),
+    }));
+    steps.extend([Enter, Escape].map(Step::Key));
+    let screens = play(&mut ui, steps);
+    assert_eq!(on(&screens[2]), "cd-mine");
+    let last = screens.last().unwrap();
+    assert_eq!((ui.tab, on(last)), (0, "cd-other"), "{}", last.join("\n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// So does "What moved": /pause is 1 Live's first row, not the agent it was left on.
+#[test]
+fn what_moved_opens_the_row_it_names_on_live() {
+    let (dir, mut ui) = live("cur-moved", &[("ce-mine", Thinking), ("ce-other", Idle)]);
+    let to_its_row = Step::With(Box::new(|ui: &mut Terminal| {
+        ui.menu = (ui.tab_panes(7, 80, usize::MAX).into_iter())
+            .flat_map(|(_, rows)| rows)
+            .position(|(_, open)| open == Some(Open::WhatMoved))
+            .unwrap();
+        Ok(())
+    }));
+    let mut steps = vec![Step::Key(Down), Step::Key(Character(b'8')), to_its_row];
+    steps.extend([Enter, Enter, Escape].map(Step::Key));
+    let screens = play(&mut ui, steps);
+    assert_eq!(on(&screens[1]), "ce-other");
+    let last = screens.last().unwrap().join("\n");
+    assert!(ui.tab == 0 && last.contains("> ❚❚ Pause"), "{last}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

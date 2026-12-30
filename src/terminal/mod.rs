@@ -952,6 +952,8 @@ struct Terminal {
     needs_wanted: bool,
     /// v9 ticket 194: the agents of the last frame's rows.
     drawn_rows: cursor::Drawn,
+    /// v9 ticket 202: the agent under the cursor when 1 Live was last drawn; in memory only.
+    live_agent: Option<cursor::Whose>,
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
     dictation_capture: Option<(Control, DictationCapture)>,
@@ -2264,6 +2266,7 @@ impl Terminal {
             opened_by: Opener::Enter,
             needs_wanted: false,
             drawn_rows: cursor::Drawn::default(),
+            live_agent: None,
             #[cfg(not(test))]
             handy_running: crate::actions::handy_running,
             #[cfg(test)]
@@ -20913,6 +20916,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         if !opens[ui.menu] {
             ui.menu = next_row(&opens, ui.menu, 1).unwrap_or(ui.menu);
         }
+        ui.keep_live_agent();
         let prompt_move = (ui.tab == 3)
             .then(|| ui.pages.prompt_move(targets[ui.menu]))
             .flatten();
@@ -21029,6 +21033,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                         if let Some(tab) = picked? {
                             ui.tab = tab;
                             ui.menu = 0;
+                            ui.drawn_rows = cursor::Drawn::default();
                             ui.read_view(None);
                         }
                     }

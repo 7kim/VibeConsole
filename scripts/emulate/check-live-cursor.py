@@ -2,7 +2,8 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyte"]
 # ///
-"""v9 ticket 194: in the real binary the cursor on 1 Live stays on its agent when the order changes.
+"""v9 ticket 194: in the real binary the cursor on 1 Live stays on its agent when the order changes,
+also while another tab is open (v9 ticket 202).
 Run: uv run scripts/emulate/check-live-cursor.py (VIBECONSOLE_BINARY=… for the installed build)
 
 Checks, in drive.py's sandbox (--emulated, bwrap; herdr and tmux are recorded, never run): on 1 Live's table, its
@@ -69,8 +70,23 @@ def main():
         offers(d, "bravo")
         order(d, "alpha", "bravo", on="bravo")
         print("ok: 1 Live: bravo moved up, then down, with the cursor on it; Enter offered bravo")
+        # v9 ticket 202: the order changes while another tab is open.
+        d.type("2")
+        d.wait("Learn controls")
+        # Its count shows each change was read while 1 Live wasn't open.
+        for states, count in (({"bravo": "needs-input"}, 2), ({"alpha": "idle"}, 1)):
+            mark = d.mark()
+            say(d, **states)
+            d.wait(f"3 Agents ●{count}", since=mark)
+        d.type("1")
+        order(d, "bravo", "alpha", on="bravo")
+        offers(d, "bravo")
+        say(d, alpha="needs-input", bravo="idle")
+        order(d, "alpha", "bravo", on="bravo")
+        print("ok: another tab and back: bravo had moved up, and the cursor was on it; Enter offered bravo")
+        mark = d.mark()
         say(d, bravo="needs-input")
-        d.wait("3 Agents ●2")  # Focus lists it once its state is read
+        d.wait("3 Agents ●2", since=mark)  # Focus lists it once its state is read
         d.type("z")
         d.wait("Focus · the agents that need you")
         order(d, "alpha", "bravo", on="alpha")
