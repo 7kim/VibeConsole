@@ -37877,6 +37877,7 @@ mod held_keys;
 mod herdr;
 mod insights;
 mod orca_bots;
+mod profile_menu;
 mod projects;
 mod refresh;
 mod remove_many;
