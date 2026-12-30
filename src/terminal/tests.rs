@@ -37876,6 +37876,7 @@ mod dictation;
 mod held_keys;
 mod herdr;
 mod insights;
+mod open_menus;
 mod orca_bots;
 mod projects;
 mod refresh;
