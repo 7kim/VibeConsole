@@ -43,6 +43,7 @@ use crate::{
     midi,
 };
 use agent_buttons::{AgentDo, EnterHold, own_row, tmux_app_menu, tmux_popup_menu};
+use change_agents::save_changed_agent_folders;
 use change_input::change_input;
 use dictation::{check, dictation_health, dictation_menu, shortcut_menu};
 use history::*;
@@ -11053,8 +11054,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         let mut unchecked = None;
         let mut refused = false;
         let saved = (|| -> Result<()> {
-            // A refused try leaves no project behind.
-            let mut config = config.clone();
+            // As saved now: a pad may have saved meanwhile. A refused try leaves no project behind.
+            let mut config = mappings::load_config(path)?;
             let mut agent = mappings::Agent::new(&name, &launch, &window)?;
             agent.octave = crate::status::valid_octave(octave.try_into()?)?;
             agent.host = host;
@@ -11078,11 +11079,13 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 agent.session.clone_from(&bot);
             }
             if let Some(old) = &existing {
+                let at = (config.agents.iter().position(|a| a.name == old.name))
+                    .ok_or_else(|| format!("file I/O: agent {} is gone", old.name))?;
                 // v9 ticket 105: whatever names it follows, in the same save.
                 if old.name != name {
                     config.rename_agent(&old.name, &name);
                 }
-                config.agents[index] = agent;
+                config.agents[at] = agent;
             } else {
                 config.agents.push(agent);
             }
@@ -11129,7 +11132,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
 /// folder. Saved by Orca's ID, so a new title changes nothing. Not `asked` (after a save): only
 /// when there is something to choose.
 fn choose_orca_session(ui: &mut impl Ui, path: &Path, index: usize, asked: bool) -> Result<()> {
-    let mut config = mappings::load_config(path)?;
+    let config = mappings::load_config(path)?;
     let agent = config.agents.get(index).ok_or("no such agent")?;
     if !asked && agent.session.is_some() {
         return Ok(());
@@ -11209,7 +11212,9 @@ fn choose_orca_session(ui: &mut impl Ui, path: &Path, index: usize, asked: bool)
     let Some(picked) = choose_saved(ui, &title, rows, saved)? else {
         return Ok(());
     };
-    config.agents[index].session = picked.checked_sub(1).map(|at| sessions[at].0.clone());
+    let mut config = mappings::load_config(path)?;
+    config.agents.get_mut(index).ok_or("no such agent")?.session =
+        picked.checked_sub(1).map(|at| sessions[at].0.clone());
     if let Err(error) = mappings::save_config(path, &config) {
         not_saved(ui, &error)?;
     }
@@ -11307,17 +11312,7 @@ fn check_orca_agent_folder(
     }
 }
 
-/// Retry the whole proposed save after each replacement. Back returns false without saving.
-fn save_changed_agent_folders(
-    ui: &mut impl Ui,
-    path: &Path,
-    current: &mappings::Config,
-    next: mappings::Config,
-) -> Result<bool> {
-    let save = &mut |next: &_| mappings::save_config(path, next);
-    save_with_agent_folders(ui, current, next, save)
-}
-/// The same, saved by `save`.
+/// [`change_agents::save_changed_agent_folders`], saved by `save`.
 fn save_with_agent_folders(
     ui: &mut impl Ui,
     current: &mappings::Config,
@@ -11550,6 +11545,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 return Ok(());
             };
             (|| {
+                let config = mappings::load_config(path)?;
                 let mut next = config.clone();
                 next.agent_dir = if dir.trim().is_empty() {
                     None
@@ -11605,7 +11601,7 @@ fn suggest_level(hits: &[u8]) -> Option<u8> {
 /// v7.9 ticket 32: 5 Devices › Hard-press level: a live meter of the hits on the MIDI device in
 /// use, a suggested level, then use it, type one, or keep the level; saved for that device.
 fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let device = config.midi_active.clone().unwrap_or_else(|| "Akai".into());
     let level = config.hard_level();
     ui.meter_mode(true, config.midi_active.as_deref())?;
@@ -11654,6 +11650,7 @@ fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let Some(chosen) = chosen else {
         return Ok(());
     };
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     config.hard_levels.retain(|(d, _)| *d != device);
     config.hard_levels.push((device, chosen));
     mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
@@ -11697,8 +11694,8 @@ fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     Ok(())
                 }
                 Some(1) => pick_combo(ui, path, Some(&combo)),
-                Some(2) => rename_combo(ui, path, config, &combo.name),
-                Some(3) => delete_combo(ui, path, config, &combo.name),
+                Some(2) => rename_combo(ui, path, &combo.name),
+                Some(3) => delete_combo(ui, path, &combo.name),
                 _ => Ok(()),
             };
             if let Err(error) = result {
@@ -11877,12 +11874,7 @@ fn pick_combo_parts(
 /// v7.9 ticket 09: rename sound combo `old`: the new name is validated like any combo name
 /// and refused when taken; every control (default, programs, app profiles) and sequence
 /// step that switches to it follows, in one atomic save. A refusal changes nothing.
-fn rename_combo(
-    ui: &mut impl Ui,
-    path: &Path,
-    mut config: mappings::Config,
-    old: &str,
-) -> Result<()> {
+fn rename_combo(ui: &mut impl Ui, path: &Path, old: &str) -> Result<()> {
     use crate::actions::Action;
     let Some(new) = text_entry(ui, "New name (letters, digits, ., - and _)", old)? else {
         return Ok(());
@@ -11890,6 +11882,7 @@ fn rename_combo(
     if new == old {
         return Ok(());
     }
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let Some(at) = config.sound_combos.iter().position(|c| c.name == old) else {
         return Err(format!("file I/O: sound combo {old} is gone; nothing changed").into());
     };
@@ -11929,18 +11922,15 @@ fn rename_combo(
 /// v7.9 ticket 09: delete sound combo `name`: list every use (ticket 08's `uses_of`), ask,
 /// then clear those assignments and remove the combo in one atomic save. The controls stay,
 /// unassigned. Cancel changes nothing.
-fn delete_combo(
-    ui: &mut impl Ui,
-    path: &Path,
-    mut config: mappings::Config,
-    name: &str,
-) -> Result<()> {
+fn delete_combo(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let gone = crate::actions::Action::SoundCombo(name.into());
     let names = |a: &crate::actions::Action| *a == gone;
     let users = mappings::uses_of(&config, ui.program().as_ref(), &names);
     if !confirm_delete(ui, path, &config, &names, "sound combo", name, &users)? {
         return Ok(());
     }
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     mappings::clear_uses(&mut config, &names).map_err(stage(Stage::Validation))?;
     config.sound_combos.retain(|c| c.name != name);
     mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
@@ -14943,8 +14933,10 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 let Some(to) = remove_layer_target(ui, &config)? else {
                     return Ok(());
                 };
+                config = mappings::load_config(path)?;
                 mappings::remove_layer(&mut config, to.0, to.1)
                     .map_err(stage(Stage::Validation))?;
+                return mappings::save_config(path, &config);
             } else {
                 let layer = if Some(row) == add { next } else { row + 2 };
                 // The Xbox button, View and Menu have their own jobs: never offered.
@@ -15092,10 +15084,12 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             if asked != Some(0) {
                 return Ok(());
             }
+            config = mappings::load_config(path)?;
             config.mappings.retain(|m| !is_xbox_button(m));
             for profile in &mut config.profiles {
                 profile.mappings.retain(|m| !is_xbox_button(m));
             }
+            return mappings::save_config(path, &config);
         }
         Some(3) => {
             // v7.9 ticket 10: each Xbox program has its own mouse stick.
@@ -15214,7 +15208,10 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         }
         _ => return Ok(()),
     }
-    mappings::save_config(path, &config)
+    // Into the config as saved now: a pad may have saved while this asked.
+    let mut now = mappings::load_config(path)?;
+    (now.tuning, now.xbox_mouse) = (config.tuning, config.xbox_mouse);
+    mappings::save_config(path, &now)
 }
 
 /// Settings -> MIDI device (v7 ticket 06): the Akai, or another MIDI device, connected now
@@ -16197,8 +16194,7 @@ fn light_patterns_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 /// values and every `${NAME}` the configuration uses.
 fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
     loop {
-        let previous = mappings::load_config(path)?;
-        let mut config = previous.clone();
+        let config = mappings::load_config(path)?;
         let list = if user { &config.vars } else { &config.env };
         let mut rows = list
             .iter()
@@ -16215,44 +16211,39 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
             return Ok(());
         };
         let current = (index < count).then(|| list[index].clone());
-        if current.is_some() {
-            match choose(ui, &rows[index], &strings(&["Edit", "Remove", "Back"]))? {
-                Some(0) => {}
-                Some(1) => {
-                    let list = if user {
-                        &mut config.vars
-                    } else {
-                        &mut config.env
-                    };
-                    list.remove(index);
-                    if let Err(error) = save_changed_agent_folders(ui, path, &previous, config) {
-                        not_saved(ui, &error)?;
-                    }
-                    continue;
-                }
+        let removed = current.is_some()
+            && match choose(ui, &rows[index], &strings(&["Edit", "Remove", "Back"]))? {
+                Some(0) => false,
+                Some(1) => true,
                 _ => continue,
-            }
+            };
+        let (old, value) = current.unwrap_or_default();
+        let mut new = None;
+        if !removed {
+            let Some(name) = text_entry(ui, "Variable name (letters, digits, _)", &old)? else {
+                continue;
+            };
+            let Some(value) = text_entry(ui, &format!("Value of {name} (one line)"), &value)?
+            else {
+                continue;
+            };
+            new = Some((name, value));
         }
-        let (name, value) = current.unwrap_or_default();
-        let Some(name) = text_entry(ui, "Variable name (letters, digits, _)", &name)? else {
-            continue;
-        };
-        let Some(value) = text_entry(ui, &format!("Value of {name} (one line)"), &value)? else {
-            continue;
-        };
+        // As saved now: a pad may have saved while this asked.
+        let previous = mappings::load_config(path)?;
+        let mut config = previous.clone();
         let list = if user {
             &mut config.vars
         } else {
             &mut config.env
         };
-        let free = match list.iter().any(|(own, _)| *own == name) {
-            true => Ok(()), // an old one keeps its name
-            false => crate::projects::variable_free(&name),
-        };
-        if index < count {
-            list[index] = (name, value);
-        } else {
-            list.push((name, value));
+        // An old one keeps its name.
+        let added = (new.as_ref()).filter(|(name, _)| list.iter().all(|(own, _)| own != name));
+        let free = added.map_or(Ok(()), |(name, _)| crate::projects::variable_free(name));
+        match (list.iter().position(|(own, _)| *own == old), new) {
+            (Some(at), Some(new)) => list[at] = new,
+            (Some(at), None) => drop(list.remove(at)),
+            (None, new) => list.extend(new),
         }
         let saved = free.map_err(stage(Stage::Validation));
         if let Err(error) =
@@ -19290,6 +19281,7 @@ fn rename_xbox_program(ui: &mut impl Ui, path: &Path) -> Result<()> {
     else {
         return Ok(());
     };
+    config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     config.xbox_names[at] = name.trim().to_owned();
     mappings::save_config(path, &config)?;
     Ok(())
