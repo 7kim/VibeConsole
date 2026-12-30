@@ -11289,6 +11289,7 @@ mod ensure_tests {
             place: Some(Ok(crate::own_terminal::Place {
                 host: crate::mappings::Host::Tmux,
                 window: "api".into(),
+                warning: None,
             })),
             folder: Some("/".into()),
             ..Default::default()

@@ -857,6 +857,7 @@ mod tests {
             place: Some(Ok(crate::own_terminal::Place {
                 host: Host::Rex,
                 window,
+                warning: None,
             })),
             folder: Some("/srv/app".into()),
             named: Some("tee-old".into()),

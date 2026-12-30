@@ -203,7 +203,11 @@ fn add_here(config: &Config, me: &Me, place: &Place, name: Option<&str>) -> Resu
     agent = Agent::new(&agent.name, &agent.launch, window)
         .map_err(|_| format!("validation: {:?}, its name in {}, can't be saved: use letters, digits, - and _ there. Nothing changed", one_line(window), host.text))?;
     agent.host = place.host;
-    add_in(config, agent, host.text, folder)
+    let mut plan = add_in(config, agent, host.text, folder)?;
+    if let Some(warning) = &place.warning {
+        plan.says += &format!("\n{warning}");
+    }
+    Ok(plan)
 }
 /// A name herdr takes, with room for a number behind it.
 fn herdr_base(base: &str) -> String {
@@ -865,6 +869,7 @@ mod tests {
             place: Some(Ok(Place {
                 host,
                 window: window.into(),
+                warning: None,
             })),
             folder: Some("/work/app".into()),
             ..Me::default()

@@ -901,6 +901,7 @@ mod tests {
             let window = Ok(Place {
                 host: Host::Herdr,
                 window,
+                warning: None,
             });
             let me = crate::status::Me {
                 kind: "claude",

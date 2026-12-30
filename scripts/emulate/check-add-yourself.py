@@ -2,6 +2,7 @@
 # requires-python = ">=3.12"
 # ///
 """v9 ticket 191: "add yourself" in a real tmux, herdr-core and Rex, with the real binary.
+v9 ticket 199: a tmux window that can rename itself is added with a warning.
 Run: uv run scripts/emulate/check-add-yourself.py (VIBECONSOLE_BINARY=… for the installed build)
 
 Each case has a made-up home with servers of its own, so the user's tmux, herdr and Rex are never asked.
@@ -81,7 +82,7 @@ class Home:
     def agents(self):
         return json.loads((self.config / "agents.json").read_text())["agents"]
 
-    def added(self, case, host, window, name="work-claude"):
+    def added(self, case, host, window, name="work-claude", renames=(False, False)):
         said = self.said()
         assert "Saved." in said and f"this session in {host}, in project work (new): {self.work}" in said, said
         agent = self.agents()[-1]
@@ -91,7 +92,10 @@ class Home:
         # In tmux only its hooks tell: they report for the agent now, and no longer for a session.
         assert row and any(state in row[0] for state in ("FINISHED", "IDLE")[:1 if host == "tmux" else 2]), row
         assert host != "tmux" or not list(self.dir.rglob("session-s1")), "it is told twice"
-        return f"ok: {case}: added; its row: {row[0].strip()}"
+        # v9 ticket 199: only a window that can rename itself.
+        fixes = [fix in said for fix in ("name the window yourself", "turn allow-rename off")]
+        assert fixes == list(renames) and (f"window {window}" in said) == any(renames), said
+        return f"ok: {case}: added{' with the warning' if any(renames) else ''}; its row: {row[0].strip()}"
 
     def refused(self, case, why):
         said = self.said()
@@ -131,6 +135,23 @@ def in_vibe_of_another():
         said = h.added("a window opened by hand beside an agent", "tmux", "api")
         assert any("first" in line and "NOT RUNNING" in line for line in h.run(BINARY, "needs-me").splitlines())
         return said
+
+
+def in_unnamed_window():
+    """A shell's window, as tmux makes one without a name: tmux calls it after the program in front."""
+    with Home() as h:
+        h.run(*tmux("vibe", "first", "sleep", "60"))
+        h.run("tmux", "new-window", "-d", "-t", "=vibe:", str(h.claude))
+        window = h.run("tmux", "display-message", "-p", "-t", "=vibe:1", "#{window_name}").strip()
+        return h.added("a window without a name", "tmux", window, renames=(True, False))
+
+
+def in_renamable_window():
+    with Home() as h:
+        h.run(*tmux("vibe", "first", "sleep", "60"))
+        h.run("tmux", "set-option", "-g", "allow-rename", "on")
+        h.run("tmux", "new-window", "-d", "-t", "=vibe:", "-n", "api", str(h.claude))
+        return h.added("a window its program can rename", "tmux", "api", renames=(False, True))
 
 
 def in_other_tmux():
@@ -189,7 +210,7 @@ def in_tmux_in_rex():
 
 
 def main():
-    cases = {"tmux": [in_vibe, in_vibe_of_another, in_other_tmux, in_split], "herdr-core": [in_herdr, in_unnamed_herdr, in_tmux_in_herdr],
+    cases = {"tmux": [in_vibe, in_vibe_of_another, in_unnamed_window, in_renamable_window, in_other_tmux, in_split], "herdr-core": [in_herdr, in_unnamed_herdr, in_tmux_in_herdr],
              "rex": [in_rex, in_unmarked_rex, in_tmux_in_rex]}
     there = {name: shutil.which(name) for name in cases}
     with ThreadPoolExecutor(3) as pool:

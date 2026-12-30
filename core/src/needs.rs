@@ -1013,7 +1013,7 @@ mod tests {
         for (id, age) in [("needs-old", hour * 3), ("needs-new", hour / 6)] {
             let file = dir.join(format!("session-{id}"));
             let line = format!("finished\t{}\tclaude\t{folder}\t\n", std::process::id());
-            std::fs::write(&file, line).unwrap();
+            crate::actions::write_atomic(&file, &line).unwrap(); // whole, as the hook writes it
             let file = std::fs::File::options().append(true).open(file).unwrap();
             file.set_modified(SystemTime::now() - age).unwrap();
         }
@@ -1075,7 +1075,7 @@ mod tests {
                 false => format!("tab:{id}"),
             };
             let line = format!("{state}\t0\t{program}\t{folder}\t{pane}\n");
-            std::fs::write(&file, line).unwrap();
+            crate::actions::write_atomic(&file, &line).unwrap(); // whole, as the hook writes it
             let file = std::fs::File::options().append(true).open(file).unwrap();
             file.set_modified(now - Duration::from_secs(*ago)).unwrap();
             let Some(reply) = reply else { continue };
@@ -1313,7 +1313,7 @@ mod tests {
         for (id, words, ago) in [("hand-1", "First.", 600), ("hand-2", "Second.", 0)] {
             let line = format!("finished\t0\tclaude\t{folder}\t\n");
             let file = dir.join(format!("session-{id}"));
-            std::fs::write(&file, line).unwrap();
+            crate::actions::write_atomic(&file, &line).unwrap(); // whole, as the hook writes it
             let file = std::fs::File::options().append(true).open(file).unwrap();
             file.set_modified(SystemTime::now() - Duration::from_secs(ago))
                 .unwrap();

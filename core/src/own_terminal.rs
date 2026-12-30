@@ -13,6 +13,8 @@ pub struct Place {
     pub host: Host,
     /// Its tmux window, its name in herdr or its session in Rex.
     pub window: String,
+    /// What to say before it is added: its window can lose the name it is found by.
+    pub warning: Option<String>,
 }
 /// One call of a program, by its name; an answer that failed or came late is an error.
 pub(crate) type Run<'a> = &'a mut dyn FnMut(&str, &[String]) -> Result<String>;
@@ -51,7 +53,11 @@ impl Here<'_> {
         let on = |is: fn(Host) -> bool, window: String| {
             let host = Host::ALL.into_iter().find(|host| is(*host));
             let host = host.ok_or("no such place for an agent")?;
-            Ok(Place { host, window })
+            Ok(Place {
+                host,
+                window,
+                warning: None,
+            })
         };
         let named = |host: Host| host.backend().named;
         let mut refused = None;
@@ -59,7 +65,10 @@ impl Here<'_> {
         // a server started from a tmux pane hands on that pane's variable, too.
         if tmux.is_some() {
             match in_tmux(self.leader, run) {
-                Ok(window) => return Some(on(|host| host.backend().windows, window)),
+                Ok((window, warning)) => {
+                    let place = on(|host| host.backend().windows, window);
+                    return Some(place.map(|place| Place { warning, ..place }));
+                }
                 Err(why) => refused = Some(why),
             }
         }
@@ -109,9 +118,16 @@ impl Here<'_> {
 
 const OTHER_TMUX: &str =
     "it runs in tmux outside session vibe, and VibeConsole reaches only its own session vibe";
-/// The window of session `vibe` this terminal is a pane of: its id, its name and its panes.
-fn vibe_pane(leader: u32, run: Run) -> Result<(String, String, usize)> {
-    let panes = "#{window_id}\t#{pane_pid}\t#{window_name}";
+/// The window of session `vibe` a terminal is a pane of.
+struct Window {
+    id: String,
+    name: String,
+    panes: usize,
+    /// v9 ticket 199: tmux, and the program in it, can rename it; false when tmux doesn't say.
+    renamed_by: [bool; 2],
+}
+fn vibe_pane(leader: u32, run: Run) -> Result<Window> {
+    let panes = "#{window_id}\t#{pane_pid}\t#{window_name}\t#{automatic-rename}\t#{allow-rename}";
     let args = strings(&["list-panes", "-s", "-t", "=vibe", "-F", panes]);
     let listed = run("tmux", &args).map_err(|e| {
         // tmux's own words for no such session, and for no server where VibeConsole looks.
@@ -123,23 +139,52 @@ fn vibe_pane(leader: u32, run: Run) -> Result<(String, String, usize)> {
     })?;
     let panes = (listed.lines())
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            Some((parts.next()?, parts.next()?, parts.next()?))
+            // A window's name has no tab: tmux takes none.
+            let mut parts = line.split('\t');
+            let pane = (parts.next()?, parts.next()?, parts.next()?);
+            Some((pane, [(); 2].map(|()| parts.next() == Some("1"))))
         })
         .collect::<Vec<_>>();
-    let own = panes.iter().find(|(_, pid, _)| *pid == leader.to_string());
-    let (id, _, name) = own.ok_or(OTHER_TMUX)?;
-    let count = panes.iter().filter(|(window, ..)| window == id).count();
-    Ok(((*id).to_owned(), (*name).to_owned(), count))
+    let own = (panes.iter()).find(|((_, pid, _), _)| *pid == leader.to_string());
+    let ((id, _, name), renamed_by) = own.ok_or(OTHER_TMUX)?;
+    Ok(Window {
+        id: (*id).to_owned(),
+        name: (*name).to_owned(),
+        panes: (panes.iter())
+            .filter(|((window, ..), _)| window == id)
+            .count(),
+        renamed_by: *renamed_by,
+    })
 }
 /// The name of the window of session `vibe` this terminal is in, also when it was split since:
 /// whose hook this is.
 pub(crate) fn vibe_window_of(leader: u32, run: Run) -> Option<String> {
-    Some(vibe_pane(leader, run).ok()?.1)
+    Some(vibe_pane(leader, run).ok()?.name)
 }
-/// The window of session `vibe` whose only pane this is, by the name that finds it.
-fn in_tmux(leader: u32, run: Run) -> Result<String> {
-    let (id, name, panes) = vibe_pane(leader, run)?;
+/// v9 ticket 199: what to say of a window that can lose its name.
+fn rename_warning(name: &str, renamed_by: [bool; 2]) -> Option<String> {
+    let (who, fix) = match renamed_by {
+        [false, false] => return None,
+        [true, false] => ("tmux", "name the window yourself"),
+        [false, true] => ("its program", "turn allow-rename off"),
+        [true, true] => (
+            "tmux or its program",
+            "name the window yourself and turn allow-rename off",
+        ),
+    };
+    Some(format!(
+        "Warning: {who} can rename its tmux window {name}, and VibeConsole then no longer finds this agent. To keep the name, in tmux: {fix}. To call the window something else, do that before you add it."
+    ))
+}
+/// The window of session `vibe` whose only pane this is, by the name that finds it, and what to
+/// say of it.
+fn in_tmux(leader: u32, run: Run) -> Result<(String, Option<String>)> {
+    let Window {
+        id,
+        name,
+        panes,
+        renamed_by,
+    } = vibe_pane(leader, run)?;
     if panes > 1 {
         return Err(format!(
             "its tmux window {name} is split, and a prompt goes to the pane in front there"
@@ -148,7 +193,10 @@ fn in_tmux(leader: u32, run: Run) -> Result<String> {
     }
     let tmux = &mut |args: &[&str]| Ok((true, run("tmux", &strings(args))?));
     match crate::actions::vibe_window(&name, tmux)? == Some(id) {
-        true => Ok(name),
+        true => {
+            let warning = rename_warning(&name, renamed_by);
+            Ok((name, warning))
+        }
         false => {
             Err(format!("two windows in tmux session vibe are called {name}; rename one").into())
         }
@@ -252,9 +300,33 @@ mod tests {
             Some(Ok(Place {
                 host: Host::Tmux,
                 window: "api".into(),
+                warning: None,
             }))
         };
         assert_eq!(place(&tmux, &answers).0, api());
+        // v9 ticket 199: whether tmux (automatic-rename) or a program (allow-rename) can rename
+        // it, as tmux 3.8 tells: 1 or 0, and nothing for a setting it doesn't know.
+        for (settings, said) in [
+            ("0\t0", [false; 2]),
+            ("1\t0", [true, false]),
+            ("0\t1", [false, true]),
+            ("1\t1", [true, true]),
+            ("\t", [false; 2]),
+            ("yes\t", [false; 2]),
+        ] {
+            let panes = format!("@1\t11\tclaude\t1\t1\n@2\t4242\tapi\t{settings}");
+            let answers = [("tmux list-panes", &*panes), ("tmux list-windows", windows)];
+            let (found, asked) = place(&tmux, &answers);
+            assert_eq!(asked.len(), 2, "no question more: {asked:?}");
+            assert!(asked.iter().all(|a| a.starts_with("tmux list-")));
+            let found = found.unwrap().unwrap();
+            assert_eq!((found.host, &*found.window), (Host::Tmux, "api"));
+            let warning = found.warning.unwrap_or_default();
+            assert_eq!(warning.is_empty(), said == [false; 2], "{warning}");
+            assert!(warning.is_empty() || warning.contains("window api"));
+            let fixes = ["name the window yourself", "turn allow-rename off"];
+            assert_eq!(fixes.map(|fix| warning.contains(fix)), said, "{warning}");
+        }
         // Box 4: started inside an Orca, herdr or Rex terminal, whose variables it passes on.
         let nested = [
             ("TMUX_PANE", "%9"),
@@ -313,6 +385,7 @@ mod tests {
         let docs = Place {
             host: Host::Herdr,
             window: "docs".into(),
+            warning: None,
         };
         let passed_on = [("TMUX_PANE", "%9"), ("HERDR_PANE_ID", PANE)];
         assert_eq!(place(&passed_on, &answers).0, Some(Ok(docs)));
@@ -347,6 +420,7 @@ mod tests {
             let found = Place {
                 host: Host::Herdr,
                 window: "api".into(),
+                warning: None,
             };
             assert_eq!(place(&vars, answers).0, Some(Ok(found)));
         });
