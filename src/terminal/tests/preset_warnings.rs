@@ -118,3 +118,36 @@ fn deleting_a_step_sequence_names_the_presets_that_run_it() {
         saved_step_sequences(ui, path, &mut Vec::new())
     });
 }
+
+#[test]
+fn a_deleted_step_sequence_gets_its_preset_refused_as_the_question_says() {
+    let (dir, path) = folder("step-deleted");
+    // build › Delete › Delete.
+    let mut ui = Script {
+        keys: vec![Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+        ..Default::default()
+    };
+    saved_step_sequences(&mut ui, &path, &mut Vec::new()).unwrap();
+    let says = "loading one that uses this saved step sequence will be refused.";
+    assert!(
+        ui.screens.iter().any(|s| s.contains(says)),
+        "{:?}",
+        ui.screens
+    );
+    let deleted = mappings::load_config(&path).unwrap();
+    assert!(!deleted.step_sequences.iter().any(|(n, _)| n == "build"));
+    // Stream › Load it › Back.
+    let mut ui = Script {
+        keys: vec![Enter, Enter, Enter, Escape].into(),
+        ..Default::default()
+    };
+    presets_menu(&mut ui, &path).unwrap();
+    let refused = "runs saved step sequence build, which doesn't exist";
+    assert!(
+        ui.screens.iter().any(|s| s.contains(refused)),
+        "{:?}",
+        ui.screens
+    );
+    assert_eq!(mappings::load_config(&path).unwrap(), deleted);
+    std::fs::remove_dir_all(dir).unwrap();
+}

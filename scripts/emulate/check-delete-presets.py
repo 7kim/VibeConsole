@@ -93,15 +93,15 @@ def main():
         broken = "preset Broken: unreadable"
         d.type("4")
         d.pick("notes")
-        asked("Delete sequence notes?", "Presets aren't changed: their controls report a missing sequence once loaded.",
+        asked("Delete sequence notes?", "Presets aren't changed: loading one that uses this sequence will be refused.",
               "preset Stream: Program 1 Note ch10 #36", broken, "preset Short: unreadable", absent=["preset Calls"])
         print("ok: deleting sequence notes lists Stream (only its mappings.json) and Broken, not Calls")
         print("ok: Short, its mappings.json without step_sequences, is refused: listed unreadable")
         d.type("8")
         d.pick("Sound combos")
         d.pick("headset")
-        asked("Delete sound combo headset?", "Presets aren't changed: their controls report a missing sound combo once "
-              "loaded.", "preset Calls: profile Meet: Program 1 Note ch10 #37", broken, absent=["preset Stream"])
+        asked("Delete sound combo headset?", "Presets aren't changed: loading one that uses this sound combo will "
+              "be refused.", "preset Calls: profile Meet: Program 1 Note ch10 #37", broken, absent=["preset Stream"])
         print("ok: deleting sound combo headset lists Calls (its app profile) and Broken, not Stream")
         d.pick("Back")  # the combos list stays open after a delete
         d.type("4")

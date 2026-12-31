@@ -69,8 +69,14 @@ pub(super) fn confirm_delete_saying(
         uses => ("See every use", uses),
     };
     if !presets.is_empty() {
-        let line =
-            format!("Presets aren't changed: their controls report a missing {what} once loaded.");
+        // A missing prompt or password is reported when used; the load checks refuse the rest.
+        let then = match what {
+            "prompt" | "saved password" => {
+                format!("their controls report a missing {what} once loaded")
+            }
+            _ => format!("loading one that uses this {what} will be refused"),
+        };
+        let line = format!("Presets aren't changed: {then}.");
         title.push_str(&format!("\n{line} {}.", presets.join("; ")));
         every.push(line);
         every.extend(presets);

@@ -32757,7 +32757,7 @@ fn deleting_a_sequence_or_combo_lists_presets_that_use_it() {
             .clone()
     };
     let sentence = |what: &str| {
-        format!("Presets aren't changed: their controls report a missing {what} once loaded.")
+        format!("Presets aren't changed: loading one that uses this {what} will be refused.")
     };
     // notes -> Delete -> Delete -> Back.
     let mut ui = Script {
