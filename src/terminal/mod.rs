@@ -14,6 +14,7 @@ mod page_data;
 mod page_rows;
 mod passwords;
 mod practice;
+mod preset_warnings;
 mod profile_files;
 mod projects;
 mod prompts;
@@ -49,6 +50,7 @@ use dictation::{check, dictation_health, dictation_menu, shortcut_menu};
 use history::*;
 use once::*;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
+use preset_warnings::{confirm_delete, confirm_delete_saying, rename_anyway, runs_step_sequence};
 use profile_files::{delete_profile, export_profile};
 use projects::*;
 use prompts::*;
@@ -10699,13 +10701,20 @@ fn saved_step_sequences(
                 if new.trim() == name {
                     return Ok(());
                 }
+                let before = config.clone();
                 mappings::rename_step_sequence(&mut config, &name, new.trim())?;
                 config.validate().map_err(stage(Stage::Validation))?;
+                let runs = |a: &crate::actions::Action| runs_step_sequence(a, &[&name]);
+                let what = "saved step sequence";
+                if !rename_anyway(ui, path, &before, what, &name, new.trim(), &runs)? {
+                    return Ok(());
+                }
                 mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
                 renamed.push((name.clone(), new.trim().to_owned()));
                 ui.applied().map_err(stage(Stage::ControllerIo))
             })(),
             Some(2) => (|| {
+                let before = config.clone();
                 let runs = |s: &Step| matches!(s, Step::Run(n) if *n == name);
                 let users = mappings::drop_steps(&mut config, &runs, |m| {
                     m.learned_name(program.as_ref())
@@ -10720,12 +10729,16 @@ fn saved_step_sequences(
                         users.join(", ")
                     ),
                 };
-                if question(
-                    ui,
-                    &format!("Delete saved step sequence {name}?\n{warning}"),
-                    &strings(&["Cancel", "Delete"]),
-                )? != Some(1)
-                {
+                // It, and the ones that only run it: they are deleted with it.
+                let kept = |n: &String| config.step_sequences.iter().any(|(k, _)| k == n);
+                let gone = (before.step_sequences.iter().map(|(n, _)| n))
+                    .filter(|n| **n == name || !kept(n))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                let names = |a: &crate::actions::Action| runs_step_sequence(a, &gone);
+                let what = "saved step sequence";
+                let asked = (what, name.as_str(), warning);
+                if !confirm_delete_saying(ui, path, &before, &names, asked, &users)? {
                     return Ok(());
                 }
                 config.step_sequences.retain(|(n, _)| *n != name);
@@ -11894,6 +11907,14 @@ fn rename_combo(ui: &mut impl Ui, path: &Path, old: &str) -> Result<()> {
     config.sound_combos[at]
         .validate()
         .map_err(stage(Stage::Validation))?;
+    let uses = |a: &Action| matches!(a, Action::SoundCombo(n) if n == old);
+    // Saved sequences follow the rename, so only a preset's own controls break.
+    let mut bare = config.clone();
+    bare.sequences.clear();
+    bare.step_sequences.clear();
+    if !rename_anyway(ui, path, &bare, "sound combo", old, &new, &uses)? {
+        return Ok(());
+    }
     let (from, to) = (Action::SoundCombo(old.into()), Action::SoundCombo(new));
     let mut renamed = mappings::replace_step_actions(&mut config, &from, &to);
     let profiles = config
@@ -16288,38 +16309,6 @@ fn uses_warning(users: &[String]) -> String {
     }
 }
 
-/// v7.9 tickets 08, 54, 56, 105, 216: Delete `what` `name`? with its `users` and the saved
-/// presets that name it (only read, never changed) in the title; Cancel first. Ticket 235:
-/// when the title is cut, "See every use (n)" lists the uses, then the presets lines; n stays
-/// the number of uses. Ticket 242: with no uses, it is "See every preset (n)", n the presets
-/// listed (unreadable ones included). Whether Delete was chosen.
-fn confirm_delete(
-    ui: &mut impl Ui,
-    path: &Path,
-    config: &mappings::Config,
-    names: &dyn Fn(&crate::actions::Action) -> bool,
-    what: &str,
-    name: &str,
-    users: &[String],
-) -> Result<bool> {
-    let mut title = format!("Delete {what} {name}?\n{}", uses_warning(users));
-    let mut every = users.to_vec();
-    let presets = preset_uses(path, config, ui.program().as_ref(), names);
-    let (see, count) = match users.len() {
-        0 if !presets.is_empty() => ("See every preset", presets.len()),
-        uses => ("See every use", uses),
-    };
-    if !presets.is_empty() {
-        let line =
-            format!("Presets aren't changed: their controls report a missing {what} once loaded.");
-        title.push_str(&format!("\n{line} {}.", presets.join("; ")));
-        every.push(line);
-        every.extend(presets);
-    }
-    let options = strings(&["Cancel", "Delete"]);
-    Ok(question_listing(ui, &title, see, &every, count, &options)? == Some(1))
-}
-
 fn prompt_action(
     ui: &mut impl Ui,
     path: &Path,
@@ -18720,34 +18709,17 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     )
                     .into());
                 }
-                let presets =
-                    preset_uses(
-                        path,
-                        &config,
-                        ui.program().as_ref(),
-                        &|action| {
-                            match action {
-                    Action::SavedSequence(saved) => saved == &name,
-                    Action::Sequence(steps) | Action::PressSequence(steps) => steps
-                        .iter()
-                        .any(|step| matches!(step, Step::NextPrompt(saved) if saved == &name)),
-                    _ => false,
-                }
-                        },
-                    );
-                if !presets.is_empty()
-                    && question_listing(
-                        ui,
-                        &format!(
-                            "Rename sequence {name} to {new}?\nPresets keep their saved assignments. Loading a preset that refers to {name} will be refused after the rename.\n{}",
-                            presets.join("\n")
-                        ),
-                        "See affected presets",
-                        &presets,
-                        presets.len(),
-                        &strings(&["Cancel", "Rename"]),
-                    )? != Some(1)
-                {
+                let uses = |action: &crate::actions::Action| {
+                    use crate::actions::Action;
+                    match action {
+                        Action::SavedSequence(saved) => saved == &name,
+                        Action::Sequence(steps) | Action::PressSequence(steps) => steps
+                            .iter()
+                            .any(|step| matches!(step, Step::NextPrompt(saved) if saved == &name)),
+                        _ => false,
+                    }
+                };
+                if !rename_anyway(ui, path, &config, "sequence", &name, &new, &uses)? {
                     return Ok(());
                 }
                 config.sequences[index].0 = new.clone();
