@@ -248,3 +248,60 @@ fn a_switched_off_light_shows_no_held_key() {
     assert_eq!(*desk.leds.lock().unwrap(), [] as [bool; 0]);
     std::fs::remove_dir_all(&desk.dir).unwrap();
 }
+
+/// v9 ticket 206: Show held keys on the lights, switched off in Status light patterns: the
+/// lights go back at once, no later hold changes them, and agent states still show.
+#[test]
+fn held_keys_can_be_switched_off_for_every_light() {
+    let mut desk = Desk::new("held-setting");
+    desk.hold(400);
+    assert!(desk.frame().is_some(), "on as shipped");
+    desk.clear();
+    desk.ui.lights.devices.as_mut().unwrap().held_keys = false;
+    desk.ui.show_lights();
+    for board in ["kbd", "accessory"] {
+        assert_eq!(desk.file(board, "matrix_effect_spectrum"), b"1", "{board}");
+    }
+    assert_eq!(desk.xbox(), ["1", "20"]);
+    assert_eq!(*desk.leds.lock().unwrap(), [false]);
+    desk.let_go();
+    desk.clear();
+    desk.hold(400);
+    assert_eq!(desk.frame(), None);
+    assert_eq!(desk.file("accessory", "matrix_effect_static"), b"");
+    assert_eq!(desk.xbox(), ["1", "20"]);
+    assert_eq!(*desk.leds.lock().unwrap(), [] as [bool; 0]);
+    desk.agent(AgentState::NeedsInput);
+    assert_eq!(desk.file("kbd", "matrix_effect_static"), ORANGE);
+    assert_eq!(desk.file("accessory", "matrix_effect_static"), ORANGE);
+    std::fs::remove_dir_all(&desk.dir).unwrap();
+}
+
+/// v9 ticket 206: its row in Status light patterns saves it, and nothing else.
+#[test]
+fn the_held_keys_row_saves_only_its_switch() {
+    let dir = std::env::temp_dir().join(format!("vibeconsole-held-row-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    mappings::save(&path, &[]).unwrap();
+    let mut wanted = mappings::load_config(&path).unwrap();
+    for (shown, on) in [("On", false), ("Off", true)] {
+        let row = 19
+            + rgb_rows(&wanted.device_lights, &["A", "B", "C", "D"])
+                .iter()
+                .position(|(label, _)| *label == format!("Show held keys on the lights: {shown}"))
+                .unwrap();
+        let mut keys = vec![Key::Down; row];
+        keys.extend([Key::Enter, Key::Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        light_patterns_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty());
+        wanted.device_lights.held_keys = on;
+        assert_eq!(mappings::load_config(&path).unwrap(), wanted);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

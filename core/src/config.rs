@@ -43,8 +43,9 @@ pub const SETTINGS_VERSION: u64 = 13;
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
 /// `rgb_step_period` (ms); older files load 4000. v7.8 ticket 28: 5 holds `follows` (each
 /// device's agent, or "all"); older files load "all". v9 ticket 17: 6 has no `folders`: they
-/// are agents.json's projects.
-pub const LIGHTS_VERSION: u64 = 6;
+/// are agents.json's projects. v9 ticket 206: 7 holds `held_keys`, whether a held key shows on
+/// the lights; older files load it on.
+pub const LIGHTS_VERSION: u64 = 7;
 /// v7.8: mappings.json's own version: 2 holds v7.8's new action words (ticket 10: `media:…`);
 /// a version 1 file loads as it is (it has none of them). An older VibeConsole refuses a
 /// version 2 file by its version, not by an unknown word.
@@ -1447,7 +1448,7 @@ mod tests {
         );
         let start = text.find(",\n  \"follows\"").unwrap();
         let v4 = format!("{}\n}}\n", &text[..start])
-            .replace("\"version\": 6", "\"version\": 4")
+            .replace("\"version\": 7", "\"version\": 4")
             .replacen("{\n", "{\n  \"folders\": [],\n", 1);
         fs::write(dir.join("lights.json"), v4).unwrap();
         let older = mappings::load_config(&path).unwrap().device_lights.follows;
@@ -3815,6 +3816,7 @@ mod tests {
         d.rgb_brightness = [200, 120, 60, 20];
         d.rgb_in_step = false; // not the default, so the round trip shows it (ticket 212)
         d.rgb_step_period = 6000; // nor this (ticket 237)
+        d.held_keys = false; // nor this (v9 ticket 206)
         for device in &mut d.rgb_devices {
             device.on = true;
         }
@@ -3874,7 +3876,7 @@ mod tests {
         // v7.7 ticket 209: a version 1 file's one keyboard brightness loads into all four
         // states, and the next save writes version 2 with one per state.
         let v1 = good
-            .replace("\"version\": 6", "\"version\": 1")
+            .replace("\"version\": 7", "\"version\": 1")
             .replacen("{\n", "{\n  \"folders\": [],\n", 1)
             .replace("  \"rgb_in_step\": false,\n", "")
             .replace("  \"rgb_step_period\": 6000,\n", "");
@@ -3888,7 +3890,7 @@ mod tests {
         mappings::save_config(&path, &old).unwrap();
         let saved = fs::read_to_string(&file).unwrap();
         assert!(
-            saved.contains("\"version\": 6") && saved.contains("\"thinking\": 77"),
+            saved.contains("\"version\": 7") && saved.contains("\"thinking\": 77"),
             "{saved}"
         );
         // v7.7 ticket 212: a version 2 file (no rgb_in_step) loads it on, and the next save
@@ -3898,7 +3900,7 @@ mod tests {
             "the test's own value"
         );
         let v2 = good
-            .replace("\"version\": 6", "\"version\": 2")
+            .replace("\"version\": 7", "\"version\": 2")
             .replacen("{\n", "{\n  \"folders\": [],\n", 1)
             .replace("  \"rgb_in_step\": false,\n", "")
             .replace("  \"rgb_step_period\": 6000,\n", "");
@@ -3909,14 +3911,14 @@ mod tests {
         mappings::save_config(&path, &old).unwrap();
         let saved = fs::read_to_string(&file).unwrap();
         assert!(
-            saved.contains("\"version\": 6") && saved.contains("\"rgb_in_step\": true"),
+            saved.contains("\"version\": 7") && saved.contains("\"rgb_in_step\": true"),
             "{saved}"
         );
         // v7.7 ticket 237: a version 3 file (no rgb_step_period) loads 4000; a version 4
         // file with 25000, or without it, is refused naming the field.
         assert!(good.contains("  \"rgb_step_period\": 6000,\n"), "{good}");
         let v3 = good
-            .replace("\"version\": 6", "\"version\": 3")
+            .replace("\"version\": 7", "\"version\": 3")
             .replacen("{\n", "{\n  \"folders\": [],\n", 1)
             .replace("  \"rgb_step_period\": 6000,\n", "");
         fs::write(&file, &v3).unwrap();
@@ -3947,6 +3949,32 @@ mod tests {
         assert!(
             error.contains("lights.json") && error.contains("rgb_in_step"),
             "{error}"
+        );
+        fs::write(&file, &good).unwrap();
+        super::forget(&file);
+
+        // v9 ticket 206: a version 6 file (no held_keys) loads it on, and the next save writes
+        // version 7 with it; a version 7 file without it is refused, naming the field.
+        assert!(good.contains("  \"held_keys\": false,\n"), "{good}");
+        let missing = good.replace("  \"held_keys\": false,\n", "");
+        fs::write(&file, &missing).unwrap();
+        super::forget(&file);
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("lights.json") && error.contains("held_keys"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), missing);
+        let v6 = missing.replace("\"version\": 7", "\"version\": 6");
+        fs::write(&file, &v6).unwrap();
+        super::forget(&file);
+        let old = mappings::load_config(&path).unwrap();
+        assert!(old.device_lights.held_keys);
+        mappings::save_config(&path, &old).unwrap();
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(
+            saved.contains("\"version\": 7") && saved.contains("\"held_keys\": true"),
+            "{saved}"
         );
         fs::write(&file, &good).unwrap();
         super::forget(&file);
@@ -4436,6 +4464,7 @@ mod tests {
         // It has no Keep effects in step: on, as shipped (ticket 212).
         all.device_lights.rgb_in_step = true;
         all.device_lights.rgb_step_period = 4000; // nor an in-step period (ticket 237)
+        all.device_lights.held_keys = true; // nor the held keys' switch (v9 ticket 206)
         // The TSV holds one mouse stick: every Xbox program gets it (v7.9 ticket 10).
         all.xbox_mouse = [all.xbox_mouse[0]; mappings::XBOX_PROGRAMS as usize];
         all.look.theme = settings.look.theme;

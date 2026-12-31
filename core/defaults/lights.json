@@ -1,5 +1,5 @@
 {
-  "version": 6,
+  "version": 7,
   "status_lights": true,
   "other": {
     "on": false,
@@ -101,6 +101,7 @@
   },
   "rgb_in_step": true,
   "rgb_step_period": 4000,
+  "held_keys": true,
   "keyboard_rgb": {
     "on": false,
     "own": null,

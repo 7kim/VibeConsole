@@ -1258,6 +1258,7 @@ pub(super) struct LightsFile {
     rgb_shared: RgbSet,
     rgb_in_step: bool,
     rgb_step_period: u16,
+    held_keys: bool,
     keyboard_rgb: KeyboardRgb,
     speakers_rgb: RgbDevice,
     mousepad_rgb: RgbDevice,
@@ -1359,6 +1360,7 @@ fn upgrade_lights(map: &mut Object, version: u64) -> Result<()> {
         (3, "rgb_in_step", json!(true)),
         (4, "rgb_step_period", json!(status::STEP_PERIOD_MS)),
         (5, "follows", everyone.into()),
+        (7, "held_keys", json!(true)),
     ] {
         if version < added {
             map.insert(key.into(), before);
@@ -1412,6 +1414,7 @@ impl LightsFile {
             rgb_shared: d.rgb_shared,
             rgb_in_step: d.rgb_in_step,
             rgb_step_period: d.rgb_step_period,
+            held_keys: d.held_keys,
             keyboard_rgb: KeyboardRgb {
                 on: d.rgb_devices[0].on,
                 own: d.rgb_devices[0].own,
@@ -1460,6 +1463,7 @@ impl LightsFile {
             rgb_brightness: self.keyboard_rgb.brightness,
             rgb_in_step: self.rgb_in_step,
             rgb_step_period: self.rgb_step_period,
+            held_keys: self.held_keys,
             follows: self.follows,
         };
         check("", devices.validate())?;

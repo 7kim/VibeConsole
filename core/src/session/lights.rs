@@ -276,10 +276,12 @@ impl Lights {
             .as_ref()
             .is_some_and(|lights| lights.rgb_devices[1].on)
     }
-    /// The keys every light shows as held; none while Test the lights shows its state.
+    /// The keys every light shows as held; none while Test the lights shows its state, or
+    /// with Show held keys on the lights off (v9 ticket 206).
     fn held_keys(&self, now: Instant) -> Vec<Key> {
         (self.held_since.iter())
             .filter(|_| !self.testing())
+            .filter(|_| self.devices.as_ref().is_some_and(|d| d.held_keys))
             .filter(|(_, since)| now.saturating_duration_since(**since) >= HELD_FOR)
             .map(|(key, _)| *key)
             .collect()

@@ -1957,6 +1957,8 @@ pub struct DevicePatterns {
     /// v7.7 ticket 237 (lights.json v4): the in-step cycle, in ms (1000–20000), for a breath
     /// or spectrum that sets none.
     pub rgb_step_period: u16,
+    /// v9 ticket 206 (lights.json v7): a key held down shows on every light that is on.
+    pub held_keys: bool,
     /// v7.8 ticket 28 (lights.json v5): the agent each light device follows, in `FOLLOWERS`
     /// order; None: every agent (the most urgent state wins, as before).
     pub follows: [Option<String>; 7],

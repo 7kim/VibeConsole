@@ -14,6 +14,12 @@ macro_rules! scene {
     };
 }
 
+/// v9 ticket 206: the row in Status light patterns that turns held keys on the lights on or off.
+pub(super) fn held_row(on: bool) -> String {
+    let on = if on { "On" } else { "Off" };
+    format!("Show held keys on the lights: {on}")
+}
+
 impl Terminal {
     /// Every light but the Akai's, as of now.
     pub(super) fn show_lights(&mut self) {

@@ -15407,6 +15407,7 @@ enum RgbRow {
     InStep,
     /// v7.7 ticket 237: its period for effects that set none.
     StepPeriod,
+    HeldKeys,
     FollowShared,
 }
 fn rgb_rows(d: &crate::status::DevicePatterns, names: &[&str; 4]) -> Vec<(String, RgbRow)> {
@@ -15477,6 +15478,7 @@ fn rgb_rows(d: &crate::status::DevicePatterns, names: &[&str; 4]) -> Vec<(String
         format!("All lights follow the shared effects ({own} have their own)"),
         RgbRow::FollowShared,
     ));
+    rows.push((show_lights::held_row(d.held_keys), RgbRow::HeldKeys));
     rows.push((
         format!(
             "Keep effects in step (breath and spectrum pulse together on every RGB light): {}",
@@ -15529,6 +15531,7 @@ fn rgb_row(
         }
         RgbRow::Switch(j) => d.rgb_devices[j].on = !d.rgb_devices[j].on,
         RgbRow::InStep => d.rgb_in_step = !d.rgb_in_step,
+        RgbRow::HeldKeys => d.held_keys = !d.held_keys,
         RgbRow::StepPeriod => {
             let secs = i32::from(d.rgb_step_period / 1000);
             let title = "In-step period, seconds (1–20), for breath and spectrum that set none";
