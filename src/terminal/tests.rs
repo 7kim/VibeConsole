@@ -17794,6 +17794,147 @@ fn program_and_all_programs_presets() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A pad doing `action` on `context`, saved with Save Program Preset from the Presets menu,
+/// loads back into that program; the lists it names stay as they are.
+fn program_preset_keeps(
+    tag: &str,
+    context: mappings::Context,
+    action: crate::actions::Action,
+    mut config: mappings::Config,
+) {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!(
+        "vibeconsole-preset-keeps-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let pad = Control::from_note(10, 36).unwrap();
+    let mut mapping = Mapping::new_action(pad, mappings::Input::Pad, action).unwrap();
+    mapping.context = context;
+    mapping.risky = !mapping.action.commands().is_empty();
+    config.mappings = vec![mapping.clone()];
+    mappings::save_config(&path, &config).unwrap();
+    let presets = |keys: Vec<Key>| {
+        let mut ui = Script {
+            keys: keys.into(),
+            context,
+            ..Default::default()
+        };
+        presets_menu(&mut ui, &path).unwrap();
+        ui.screens.join("\n----\n")
+    };
+    let mut save = vec![Enter]; // Save Program Preset
+    save.extend(b"Live".map(Character));
+    save.extend([Enter, Escape]);
+    let screens = presets(save);
+    assert!(
+        dir.join("presets/Live.program-preset").exists(),
+        "{screens}"
+    );
+    config.mappings.clear();
+    mappings::save_config(&path, &config).unwrap();
+    let screens = presets(vec![Enter, Enter, Enter, Escape]); // Live -> Load it -> Back
+    assert!(
+        screens.contains("Loaded Live preset successfully"),
+        "{screens}"
+    );
+    let loaded = mappings::load_config(&path).unwrap();
+    assert_eq!(loaded.mappings, [mapping]);
+    config.mappings = loaded.mappings.clone();
+    assert_eq!(loaded, config, "only mappings are loaded");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn notes_sequence() -> mappings::Config {
+    let prompt = crate::actions::Action::Prompt {
+        file: "review".into(),
+        target: crate::actions::Target::Agent("claude".into()),
+        enter: false,
+    };
+    mappings::Config {
+        sequences: vec![("notes".into(), vec![prompt])],
+        ..mappings::Config::default()
+    }
+}
+
+#[test]
+fn a_program_preset_keeps_a_saved_prompt_sequence() {
+    let action = crate::actions::Action::SavedSequence("notes".into());
+    let context = mappings::Context::akai(0);
+    program_preset_keeps("sequence", context, action, notes_sequence());
+}
+
+#[test]
+fn a_program_preset_keeps_a_saved_step_sequence() {
+    use crate::actions::{Action, Step};
+    let config = mappings::Config {
+        step_sequences: vec![("build".into(), vec![Step::Wait(100)])],
+        ..mappings::Config::default()
+    };
+    let action = Action::Sequence(vec![Step::Run("build".into())]);
+    program_preset_keeps("steps", mappings::Context::akai(0), action, config);
+}
+
+#[test]
+fn a_program_preset_keeps_a_next_prompt_steps_sequence() {
+    use crate::actions::{Action, Step};
+    let action = Action::Sequence(vec![Step::NextPrompt("notes".into())]);
+    let context = mappings::Context::akai(0);
+    program_preset_keeps("next", context, action, notes_sequence());
+}
+
+#[test]
+fn a_program_preset_keeps_a_sound_combo() {
+    use vibeconsole_core::sound::{Combo, Named};
+    let named = |name: &str| Named {
+        name: name.into(),
+        label: name.into(),
+    };
+    let config = mappings::Config {
+        sound_combos: vec![Combo {
+            name: "headset".into(),
+            speaker: named("alsa_output.x"),
+            mic: named("alsa_input.x"),
+            mode: None,
+        }],
+        ..mappings::Config::default()
+    };
+    let action = crate::actions::Action::SoundCombo("headset".into());
+    program_preset_keeps("combo", mappings::Context::akai(0), action, config);
+}
+
+#[test]
+fn a_program_preset_keeps_a_user_variable() {
+    let config = mappings::Config {
+        vars: vec![("REPO".into(), "/work".into())],
+        ..mappings::Config::default()
+    };
+    let action = crate::actions::Action::parse("command:dev:${REPO}:make").unwrap();
+    program_preset_keeps("var", mappings::Context::akai(0), action, config);
+}
+
+#[test]
+fn a_program_preset_keeps_a_startup_variable() {
+    let config = mappings::Config {
+        env: vec![("REPO".into(), "/work".into())],
+        ..mappings::Config::default()
+    };
+    let action = crate::actions::Action::parse("command:dev:${REPO}:make").unwrap();
+    program_preset_keeps("env", mappings::Context::akai(0), action, config);
+}
+
+#[test]
+fn a_program_preset_is_saved_for_another_midi_device() {
+    let config = mappings::Config {
+        midi_devices: vec!["Keystation".into()],
+        ..mappings::Config::default()
+    };
+    let action = crate::actions::Action::OutputMute;
+    program_preset_keeps("midi", mappings::Context::midi(0), action, config);
+}
+
 /// v7 ticket 26: Claude's profile is shown for review and saved only when confirmed; a
 /// reply that fails the checks saves nothing.
 #[test]

@@ -2959,8 +2959,8 @@ pub fn preset_file_name(name: &str) -> String {
 pub fn program_preset_file_name(name: &str) -> String {
     safe_file_name(name, "program-preset")
 }
-/// v7 ticket 47: a program preset is the mappings of one program (`context`), both banks;
-/// nothing else of the setup.
+/// v7 ticket 47: a program preset is the mappings of one program (`context`), both banks,
+/// with the lists they may name so the file passes the checks; loading takes only the mappings.
 pub fn program_preset(config: &Config, context: Context) -> Config {
     Config {
         mappings: config
@@ -2969,6 +2969,12 @@ pub fn program_preset(config: &Config, context: Context) -> Config {
             .filter(|m| m.context == context)
             .cloned()
             .collect(),
+        sequences: config.sequences.clone(),
+        step_sequences: config.step_sequences.clone(),
+        sound_combos: config.sound_combos.clone(),
+        vars: config.vars.clone(),
+        env: config.env.clone(),
+        midi_devices: config.midi_devices.clone(),
         ..Config::default()
     }
 }
