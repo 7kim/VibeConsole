@@ -2,7 +2,7 @@ use crate::config::place::{at, clash, reworded};
 pub use crate::context::Context;
 use crate::feedback::{Feedback, Settings};
 use crate::{Control, DEVICE, Result, exchange};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -1982,6 +1982,21 @@ impl Config {
             look(&|| format!("step sequence {name}"), &steps);
         }
         out
+    }
+    /// Every saved prompt the config names: in an action, a single-use mark, a category or a
+    /// project.
+    pub fn prompts_named(&self) -> BTreeSet<String> {
+        let mut config = self.clone();
+        let mut names = (config.actions_mut())
+            .flat_map(|a| a.prompt_files().into_iter().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
+        let listed = self
+            .prompt_categories
+            .iter()
+            .flat_map(|(_, prompts)| prompts);
+        names.extend(self.single_use.iter().chain(listed).cloned());
+        names.extend(self.prompt_projects.keys().cloned());
+        names
     }
     /// Every action the config holds: the controls' (Default and profiles), the saved prompt
     /// sequences' and the saved step sequences'.
