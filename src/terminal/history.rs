@@ -62,8 +62,9 @@ fn put_back(
         false => format!("{done} Sent already, stays in 4 Prompts › Done: {sent}."),
     }))
 }
-/// A single-use prompt sent since `config` was saved has its file in Done, and putting back
-/// moves no file: it stays used up, with no rename left to make. Returns those names.
+/// A prompt sent once since `config` was saved, marked single-use in it or only later, has its
+/// file in Done, and putting back moves no file: it stays used up, with no rename left to make.
+/// Returns those names.
 fn keep_used_up(
     path: &Path,
     config: &mut mappings::Config,
@@ -71,7 +72,7 @@ fn keep_used_up(
 ) -> Result<String> {
     let dir = crate::actions::prompts_dir_for(path)?;
     let (mut sent, mut gone) = (Vec::new(), BTreeSet::new());
-    for name in &config.single_use {
+    for name in &config.prompts_named() {
         // Its file's name now: back through the renames still to be made.
         let (mut file, mut chain) = (name, Vec::new());
         for (i, (from, to)) in renames.prompts.iter().enumerate().rev() {

@@ -780,3 +780,25 @@ fn history_past_a_rename_and_a_send_leaves_the_prompt_in_done() {
     assert!(!dir.join("prompts/old").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The prompt was marked single-use in a later save than its pad: History past the mark clears
+/// the pad and the category too, as the older setup's uses count, not its marks.
+#[test]
+fn history_past_the_mark_and_a_send_leaves_the_prompt_in_done() {
+    let (dir, path) = used_once("marked", |path| {
+        let mut unmarked = mappings::load_config(path).unwrap();
+        unmarked.single_use.clear();
+        unmarked.prompt_categories = vec![("Work".into(), vec!["once".into()])];
+        mappings::save_config(path, &unmarked).unwrap();
+        mappings::save_config(path, &config()).unwrap();
+    });
+    let put = history(&path, &[Down, Enter]);
+    assert!(
+        put.starts_with("Put back") && put.contains("Done: once"),
+        "{put}"
+    );
+    still_used(&dir, &path);
+    let categories = mappings::load_config(&path).unwrap().prompt_categories;
+    assert!(categories.iter().all(|(_, prompts)| prompts.is_empty()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
