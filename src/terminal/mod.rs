@@ -5220,10 +5220,12 @@ impl Terminal {
         if changed && let Some(practice) = &mut self.practice {
             practice.before = None;
         }
-        // A lock pins its profile whatever is focused; otherwise only a focus change moves.
+        // A lock pins its profile whatever is focused; otherwise only a focus change moves,
+        // or the active profile being deleted.
+        let gone = (self.profile.as_deref()).is_some_and(|name| config.profile(name).is_none());
         // v9 ticket 181: the app a running job brought forward cancels nothing of that job.
         let brought = focused.is_some() && vibeconsole_core::front::claimed() == focused;
-        if config.lock.is_some() || changed {
+        if config.lock.is_some() || changed || gone {
             match brought {
                 true => self.change_profile_brought(config.choice(focused.as_deref()))?,
                 false => self.change_profile(config.choice(focused.as_deref()), true)?,
