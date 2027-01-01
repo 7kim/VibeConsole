@@ -1,4 +1,5 @@
-//! v9 ticket 02: `vibeconsole-xbox`, run by hand as root (sudo). Takes one Xbox controller
+//! v9 ticket 02: `vibeconsole-xbox`, run by hand as root (sudo) or, v9 ticket 70, as a service
+//! under its own account (`vibeconsole-xbox install`, see `service.rs`). Takes one Xbox controller
 //! on the cable (the first, or `--serial`/`--port`) from its kernel driver, gives games one virtual controller through uinput, and
 //! on exit stops the motors and hands the controller back to the kernel driver.
 use evdev::{AttributeSet, BusType, EventSummary, FFEffectCode, FFEffectKind, InputId, UInputCode};
@@ -12,7 +13,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use vibeconsole_xbox::{choice, gip, pad, triggers};
+use vibeconsole_xbox::{choice, gip, pad, service, triggers};
 
 /// GIP's interface: vendor class, subclass 0x47, protocol 0xD0 ([MS-GIPUSB] §2.2.9.1).
 const GIP_INTERFACE: (u8, u8, u8) = (0xFF, 0x47, 0xD0);
@@ -31,7 +32,14 @@ fn main() -> ExitCode {
     {
         return watch(interface);
     }
-    match run() {
+    let done = match &args[..] {
+        [_, command] if command == "install" => install(),
+        [_, command] if command == "uninstall" => {
+            service::uninstall("/".as_ref(), &mut command_line).and_then(|()| report(false))
+        }
+        _ => run(),
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("vibeconsole-xbox: {e}");
@@ -40,14 +48,115 @@ fn main() -> ExitCode {
     }
 }
 
+/// v9 ticket 70: installs the service, then says which controllers it holds, read back.
+fn install() -> Result<()> {
+    // Run by hand, a driver would keep its controller from the service.
+    choice::lock(choice::LOCK.as_ref(), true)?;
+    let exe = std::env::current_exe().map_err(|e| format!("install: this program: {e}"))?;
+    service::install("/".as_ref(), &exe, &mut command_line)?;
+    report(true)
+}
+
+/// Which driver has each controller the service is for, after it was installed or removed.
+fn report(installed: bool) -> Result<()> {
+    println!(
+        "{}",
+        if installed {
+            "installed"
+        } else {
+            "uninstalled"
+        }
+    );
+    let started = Instant::now();
+    loop {
+        let all = controllers()?
+            .iter()
+            .filter(|(f, ..)| f.id == service::MODEL)
+            .map(|(f, info, number)| {
+                let driver = driver_of(&interface_name(info, &f.port, *number)?);
+                Ok((f.port.clone(), driver))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let right = |d: &Option<String>| match d.as_deref() {
+            Some("usbfs") => installed,
+            Some(_) => !installed,
+            None => false,
+        };
+        let wrong = all.iter().find(|(_, d)| !right(d));
+        if let Some((port, driver)) = wrong {
+            if started.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            return Err(format!(
+                "read back: the controller on port {port} is held by {}; replug it, and see \
+                 journalctl -u 'vibeconsole-xbox@*'",
+                driver.as_deref().unwrap_or("no driver")
+            ));
+        }
+        for (port, driver) in &all {
+            let driver = driver.as_deref().filter(|d| *d != "usbfs");
+            let driver = driver.unwrap_or("the service");
+            println!("the controller on port {port} is held by {driver}");
+        }
+        return Ok(());
+    }
+}
+
+/// Runs a command for [`service`].
+fn command_line(args: &[&str]) -> Result<()> {
+    let output = std::process::Command::new(args[0])
+        .args(&args[1..])
+        .output()
+        .map_err(|e| format!("{}: {e}", args[0]))?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(format!(
+            "{}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
 fn run() -> Result<()> {
     let options = choice::parse(std::env::args().skip(1))?;
-    let mut devices = controllers()?;
-    let found = devices.iter().map(|(f, ..)| f.clone()).collect::<Vec<_>>();
-    let chosen = choice::choose(&found, &options.which)?;
+    // v9 ticket 70: an instance of the service, started by udev for this one device.
+    let service = matches!(options.which, choice::Which::Device(..));
+    let started = Instant::now();
+    let (mut devices, found, chosen) = loop {
+        let devices = controllers()?;
+        let found = devices.iter().map(|(f, ..)| f.clone()).collect::<Vec<_>>();
+        match choice::choose(&found, &options.which) {
+            Ok(chosen) => break (devices, found, chosen),
+            Err(_) if options.hand_back => return Ok(()), // unplugged
+            // The kernel announces a device before it has read its interfaces.
+            Err(_) if service && started.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    };
     if options.list {
         found.iter().for_each(|f| println!("{f}"));
         return Ok(());
+    }
+    let (this, info, number) = devices.swap_remove(chosen);
+    // Its sysfs name, e.g. 3-4.1:1.0: port, configuration, interface.
+    let name = interface_name(&info, &this.port, number)?;
+    // In the service's runtime folder from before the controller is taken until it is handed back.
+    let taken = std::env::var_os("RUNTIME_DIRECTORY")
+        .filter(|_| service)
+        .map(|dir| std::path::Path::new(&dir).join("taken"));
+    if options.hand_back {
+        let done = taken.is_none_or(|t| !t.exists()) && driver_of(&name).is_some();
+        return if done { Ok(()) } else { hand_back(&name) };
+    }
+    if driver_of(&name).as_deref() == Some("usbfs") {
+        return Err(format!(
+            "find: another program already holds {this}; if it is the service: sudo systemctl \
+             stop 'vibeconsole-xbox@*'"
+        ));
     }
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [
@@ -58,11 +167,14 @@ fn run() -> Result<()> {
         signal_hook::flag::register(signal, Arc::clone(&stop))
             .map_err(|e| format!("signals: {e}"))?;
     }
-    let _lock = choice::lock(choice::LOCK.as_ref(), options.check)?;
+    // The service's instances each have their own controller and socket, and /run is root's.
+    let _lock = match service {
+        true => None,
+        false => choice::lock(choice::LOCK.as_ref(), options.check)?,
+    };
     if options.check {
         return Ok(());
     }
-    let (this, info, number) = devices.swap_remove(chosen);
     let (vendor, product) = this.id;
     let version = info.device_version();
     println!("taking {this}");
@@ -76,15 +188,12 @@ fn run() -> Result<()> {
         .open()
         .wait()
         .map_err(|e| format!("open: {e} (run it with sudo)"))?;
-    // Its sysfs name, e.g. 3-4.1:1.0: device, configuration, interface.
-    let config = device
-        .active_configuration()
-        .map_err(|e| format!("open: {e}"))?
-        .configuration_value();
-    let name = format!("{}:{config}.{number}", this.port);
     // Before the controller is taken: whatever ends this process, even kill -9, the watcher sees
     // its pipe close and hands the controller back.
     let exe = std::env::current_exe().map_err(|e| format!("watcher: {e}"))?;
+    if let Some(taken) = &taken {
+        std::fs::write(taken, "").map_err(|e| format!("{}: {e}", taken.display()))?;
+    }
     let mut watcher = std::process::Command::new(exe)
         .args(["--watch", &name])
         .stdin(std::process::Stdio::piped())
@@ -98,7 +207,17 @@ fn run() -> Result<()> {
     let result = drive(&interface, (vendor, product, version), &stop);
     drop((interface, device));
     drop(watcher.stdin.take());
-    let _ = watcher.wait();
+    if let (Ok(status), Some(taken)) = (watcher.wait(), &taken)
+        && status.success()
+    {
+        let _ = std::fs::remove_file(taken); // left there, it is only handed back once more
+    }
+    // Unplugged is no failure: the service must not start again for it.
+    let here = std::fs::read_to_string(info.sysfs_path().join("devnum"));
+    if result.is_err() && here.ok().and_then(|n| n.trim().parse().ok()) != Some(this.device) {
+        println!("unplugged");
+        return Ok(());
+    }
     result
 }
 
@@ -126,41 +245,73 @@ fn controllers() -> Result<Vec<(choice::Found, nusb::DeviceInfo, u8)>> {
         .collect())
 }
 
-/// `--watch <interface>`: the hand-back. Waits for the driver to end (its pipe closes, however
-/// it ended) and for its claim to go, then resets the controller so it starts over as if just
-/// plugged in, and checks a kernel driver (xone, xpad) took it. Seen 22 Dec 2026: after kill -9
-/// the kernel leaves the interface unbound; and a controller already started stops sending the
-/// Hello a kernel driver waits for, so xone bound again but made no gamepad until a reset.
+/// `--watch <interface>`: waits for the driver to end (its pipe closes, however it ended) and
+/// for its claim to go, then hands the controller back.
 fn watch(interface: &str) -> ExitCode {
     use std::io::Read;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // Ctrl+C reaches the whole process group; the watcher must outlive the driver.
+        // Ctrl+C, and the service's stop, reach both processes; the watcher must outlive the
+        // driver.
         unsafe { libc::signal(signal, libc::SIG_IGN) };
     }
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
-    let dir = std::path::Path::new("/sys/bus/usb/devices").join(interface);
-    let driver = || std::fs::read_link(dir.join("driver")).ok();
-    let claimed = || driver().is_some_and(|d| d.ends_with("usbfs"));
     for _ in 0..40 {
-        if !claimed() {
+        if driver_of(interface).as_deref() != Some("usbfs") {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let reset = reset_controller(interface);
-    if reset == Err("unplugged".into()) {
-        return ExitCode::SUCCESS; // the kernel binds it again when it's plugged back in
+    match hand_back(interface) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("vibeconsole-xbox: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The sysfs name of a controller's GIP interface, e.g. 3-4.1:1.0.
+fn interface_name(info: &nusb::DeviceInfo, port: &str, number: u8) -> Result<String> {
+    let config = std::fs::read_to_string(info.sysfs_path().join("bConfigurationValue"))
+        .map_err(|e| format!("find: {port}: {e}"))?;
+    Ok(format!("{port}:{}.{number}", config.trim()))
+}
+
+/// The driver holding `interface` (e.g. 3-4.1:1.0); usbfs is a program like this one.
+fn driver_of(interface: &str) -> Option<String> {
+    let link = std::path::Path::new("/sys/bus/usb/devices").join(interface);
+    let driver = std::fs::read_link(link.join("driver")).ok()?;
+    Some(driver.file_name()?.to_string_lossy().into())
+}
+
+/// Resets the controller so it starts over as if just plugged in, and checks a kernel driver
+/// (xone, xpad) took it. Seen 22 Dec 2026: after kill -9 the kernel leaves the interface unbound;
+/// and a controller already started stops sending the Hello a kernel driver waits for, so xone
+/// bound again but made no gamepad until a reset.
+fn hand_back(interface: &str) -> Result<()> {
+    let mut reset = reset_controller(interface);
+    for _ in 0..3 {
+        match &reset {
+            Err(e) if e == "unplugged" => return Ok(()), // bound again when it's plugged back in
+            Err(_) => reset = reset_controller(interface),
+            Ok(()) => break,
+        }
     }
     for _ in 0..60 {
-        match driver() {
-            Some(d) if !d.ends_with("usbfs") => {
-                let name = d.file_name().unwrap_or_default().to_string_lossy();
+        match driver_of(interface) {
+            Some(name) if name != "usbfs" => {
+                // Without the reset the kernel driver holds a controller that stays silent.
+                reset.map_err(|e| {
+                    format!("hand back: {interface} is on {name} but wasn't reset: {e}; replug it")
+                })?;
                 println!("handed {interface} back to {name}");
-                return ExitCode::SUCCESS;
+                return Ok(());
             }
             Some(_) => {}
+            // The device itself, not /sys, which only root can write: the service isn't root.
             None => {
-                let _ = std::fs::write("/sys/bus/usb/drivers_probe", interface);
+                let _ = open(interface)
+                    .and_then(|(d, n)| d.attach_kernel_driver(n).map_err(|e| e.to_string()));
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -169,14 +320,13 @@ fn watch(interface: &str) -> ExitCode {
         .err()
         .map(|e| format!(" (reset: {e})"))
         .unwrap_or_default();
-    eprintln!("vibeconsole-xbox: hand back: {interface} has no driver{why}; replug the controller");
-    ExitCode::FAILURE
+    Err(format!(
+        "hand back: {interface} has no driver{why}; replug the controller"
+    ))
 }
 
-/// Tells the controller behind `interface` (e.g. 3-4.1:1.0) to start over (Set Device State
-/// Reset), so the kernel driver gets the Hello it waits for. A USB reset is not enough: after one
-/// the controller said nothing for 10 s (usbmon, 22 Dec 2026).
-fn reset_controller(interface: &str) -> Result<()> {
+/// The device of `interface` (e.g. 3-4.1:1.0) and the interface's number.
+fn open(interface: &str) -> Result<(nusb::Device, u8)> {
     let (port, number) = interface.split_once(':').unwrap_or_default();
     let number = number
         .rsplit('.')
@@ -189,6 +339,14 @@ fn reset_controller(interface: &str) -> Result<()> {
         .find(|d| d.sysfs_path().file_name().is_some_and(|n| n == port))
         .ok_or("unplugged")?;
     let device = info.open().wait().map_err(|e| e.to_string())?;
+    Ok((device, number))
+}
+
+/// Tells the controller behind `interface` to start over (Set Device State Reset), so the kernel
+/// driver gets the Hello it waits for. A USB reset is not enough: after one the controller said
+/// nothing for 10 s (usbmon, 22 Dec 2026).
+fn reset_controller(interface: &str) -> Result<()> {
+    let (device, number) = open(interface)?;
     let claimed = device
         .detach_and_claim_interface(number)
         .wait()
@@ -279,8 +437,10 @@ fn drive(
         .map_err(|e| format!("light: {e}"))?;
     // v9 ticket 68: only while this driver holds a controller. Without it the rest still works.
     let group = std::env::var("SUDO_GID").ok().and_then(|g| g.parse().ok());
-    let requests = triggers::Requests::listen(triggers::SOCKET.as_ref(), group)
-        .inspect_err(|e| eprintln!("trigger motors: {}: {e}", triggers::SOCKET))
+    let runtime = std::env::var_os("RUNTIME_DIRECTORY").map(Into::into);
+    let (socket, group, mode) = triggers::place(runtime, group);
+    let requests = triggers::Requests::listen(&socket, group, mode)
+        .inspect_err(|e| eprintln!("trigger motors: {}: {e}", socket.display()))
         .ok();
     println!("started; virtual controller ready (Ctrl+C to stop)");
     let result = serve(

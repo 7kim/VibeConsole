@@ -2105,7 +2105,7 @@ pub struct Pad {
     rumble_nodes: Option<Vec<std::path::PathBuf>>,
     /// v9 ticket 68: where VibeConsole's own Xbox driver takes trigger pulses (None for a
     /// stand-in: it never reaches a real controller), and when the last one sent is over.
-    driver_socket: Option<std::path::PathBuf>,
+    driver_run_dir: Option<std::path::PathBuf>,
     pulse_ends: Option<std::time::Instant>,
     /// v7.9 ticket 18: where Share is read, and its reads not yet returned.
     share: ShareKeys,
@@ -2156,7 +2156,7 @@ impl Pad {
             .map_err(|e| format!("Xbox controllers unavailable: {e}"))?;
         let mut pad = Self::with(Some(gilrs));
         // An emulated run's sandbox still sees /run: it never reaches the real driver.
-        pad.driver_socket = crate::emulated().is_none().then(|| DRIVER_SOCKET.into());
+        pad.driver_run_dir = crate::emulated().is_none().then(|| DRIVER_RUN.into());
         pad.share = pad.gilrs.as_ref().map(ShareKeys::open).unwrap_or_default();
         Ok(pad)
     }
@@ -2169,7 +2169,7 @@ impl Pad {
             upload,
             #[cfg(test)]
             rumble_nodes: None,
-            driver_socket: None,
+            driver_run_dir: None,
             pulse_ends: None,
             share: ShareKeys::default(),
             share_read: Default::default(),
@@ -2659,15 +2659,15 @@ impl Pad {
     /// v9 ticket 68: with Xbox tuning's trigger rumble on, pulses both trigger motors through
     /// VibeConsole's own driver. False: off, or that driver isn't running.
     fn pulse(&mut self, ms: u64, tuning: &crate::mappings::Tuning) -> crate::Result<bool> {
-        let Some(socket) = self
-            .driver_socket
+        let Some(run) = self
+            .driver_run_dir
             .as_ref()
             .filter(|_| tuning.rumble_triggers)
         else {
             return Ok(false);
         };
-        let sent = ask_triggers(socket, tuning.rumble_strength.percent(), ms)
-            .map_err(|e| format!("Trigger rumble failed: {}: {e}", socket.display()))?;
+        let sent = ask_triggers(run, tuning.rumble_strength.percent(), ms)
+            .map_err(|e| format!("Trigger rumble failed: {e}"))?;
         if sent {
             let length = std::time::Duration::from_millis(ms);
             self.pulse_ends = Some(std::time::Instant::now() + length);
@@ -2738,10 +2738,10 @@ impl Pad {
     }
     pub fn stop_rumble(&mut self) {
         self.playing.clear();
-        if let (Some(ends), Some(socket)) = (self.pulse_ends.take(), &self.driver_socket)
+        if let (Some(ends), Some(run)) = (self.pulse_ends.take(), &self.driver_run_dir)
             && std::time::Instant::now() < ends
         {
-            let _ = ask_triggers(socket, 0, 0); // the driver also ends it by itself
+            let _ = ask_triggers(run, 0, 0); // the driver also ends it by itself
         }
     }
     /// v7.8 ticket 60: doctor's fallback-mapping warning for each connected controller that
@@ -3367,6 +3367,24 @@ mod tests {
         assert_eq!(at("Cable", 0x02ea), (Some(Link::Usb), Some("xpad".into())));
         assert_eq!(at("Odd", 0x0001), (None, None));
         assert_eq!(at("Missing", 0x0b12), (None, None));
+        // v9 ticket 70: VibeConsole's own driver: a virtual controller, and usbfs holding a GIP
+        // interface. Another program's virtual controller, or another USB device, isn't it.
+        device("Ours", "virtual/input/input6", "0003", "0b12", &[]);
+        let held = root.join("bus/usb/drivers/usbfs/3-4:1.0");
+        std::fs::create_dir_all(&held).unwrap();
+        for (file, text) in [
+            ("Class", "ff\n"),
+            ("SubClass", "47\n"),
+            ("Protocol", "00\n"),
+        ] {
+            std::fs::write(held.join(format!("bInterface{file}")), text).unwrap();
+        }
+        assert_eq!(at("Ours", 0x0b12), (Some(Link::Usb), None));
+        std::fs::write(held.join("bInterfaceProtocol"), "d0\n").unwrap();
+        assert_eq!(
+            at("Ours", 0x0b12),
+            (Some(Link::Usb), Some(OWN_DRIVER.into()))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6576,8 +6594,11 @@ mod tests {
     #[test]
     fn trigger_rumble_asks_the_driver_and_stops_with_the_rumble() {
         use crate::status::Rumble;
-        let path = std::env::temp_dir().join(format!("vibeconsole-pulse-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let run = std::env::temp_dir().join(format!("vibeconsole-pulse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        // v9 ticket 70: the service's controller; the one run by hand is at the top.
+        let path = run.join("vibeconsole-xbox/003-051/sock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let driver = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
         driver.set_nonblocking(true).unwrap();
         let asked = || {
@@ -6586,8 +6607,11 @@ mod tests {
             Some(String::from_utf8(buffer[..n].to_vec()).unwrap())
         };
         let mut pad = Pad::stand_in();
-        assert_eq!(pad.driver_socket, None, "a stand-in reaches no real driver");
-        pad.driver_socket = Some(path.clone());
+        assert_eq!(
+            pad.driver_run_dir, None,
+            "a stand-in reaches no real driver"
+        );
+        pad.driver_run_dir = Some(run.clone());
         pad.tuning.rumble = true;
         pad.rumble(Rumble::Short).unwrap();
         assert_eq!(asked(), None, "off by default");
@@ -6604,11 +6628,17 @@ mod tests {
         pad.tuning.rumble_strength = crate::mappings::RumbleStrength::Strong;
         pad.rumble(Rumble::Long).unwrap();
         assert_eq!(asked().as_deref(), Some("triggers 100 6000"));
+        let by_hand =
+            std::os::unix::net::UnixDatagram::bind(run.join("vibeconsole-xbox.sock")).unwrap();
+        pad.rumble(Rumble::Long).unwrap();
+        assert_eq!(asked().as_deref(), Some("triggers 100 6000"));
+        assert_eq!(by_hand.recv(&mut [0; 64]).unwrap(), 17, "both are asked");
+        drop(by_hand);
         let tuning = pad.tuning.clone();
         drop(pad);
         assert_eq!(asked().as_deref(), Some("triggers 0 0"), "quit");
         let mut pad = Pad::stand_in();
-        pad.driver_socket = Some(path.clone());
+        pad.driver_run_dir = Some(run.clone());
         assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, true));
         drop(driver);
         // A child another test thread is spawning shares the socket until it execs, so its
@@ -6620,7 +6650,7 @@ mod tests {
             }
         });
         assert!(killed, "killed");
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&run).unwrap();
         assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, false), "gone");
     }
 

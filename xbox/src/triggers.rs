@@ -9,6 +9,18 @@ use std::time::{Duration, Instant};
 /// Where the driver listens while it holds a controller. /run is root's, so no other user can
 /// put a socket here first.
 pub const SOCKET: &str = "/run/vibeconsole-xbox.sock";
+
+/// Where this driver listens, and who may ask: by hand, root's [`SOCKET`] and the group of the
+/// user who ran sudo. v9 ticket 70, as the service: `sock` in its own runtime folder, and every
+/// local user, as it starts before anyone logs in. All they can ask for is a [`Pulse`].
+pub fn place(runtime: Option<PathBuf>, sudo_group: Option<u32>) -> (PathBuf, Option<u32>, u32) {
+    match runtime {
+        Some(dir) => (dir.join("sock"), None, 0o666),
+        None if sudo_group.is_some() => (SOCKET.into(), sudo_group, 0o660),
+        None => (SOCKET.into(), None, 0o600),
+    }
+}
+
 /// The longest pulse: VibeConsole's longest rumble (2000 ms) as a long pattern (three times it).
 const LONGEST_MS: u16 = 6000;
 
@@ -41,9 +53,8 @@ pub struct Requests {
 }
 
 impl Requests {
-    /// Listens at `path`, owned by root. `group` may write to it too: the group of the user who
-    /// ran the driver with sudo. None: only root.
-    pub fn listen(path: &Path, group: Option<u32>) -> io::Result<Self> {
+    /// Listens at `path` with this `mode`, its group changed to `group` if given ([`place`]).
+    pub fn listen(path: &Path, group: Option<u32>, mode: u32) -> io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         match std::fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -57,7 +68,6 @@ impl Requests {
         if group.is_some() {
             std::os::unix::fs::chown(path, None, group)?;
         }
-        let mode = if group.is_some() { 0o660 } else { 0o600 };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
         Ok(requests)
     }
@@ -228,13 +238,26 @@ mod tests {
     }
 
     #[test]
+    fn by_hand_only_the_sudo_user_may_ask_and_the_service_takes_any_user() {
+        let run = |dir: &str| Some(PathBuf::from(dir));
+        assert_eq!(place(None, None), (SOCKET.into(), None, 0o600));
+        assert_eq!(place(None, Some(7)), (SOCKET.into(), Some(7), 0o660));
+        let service = place(run("/run/vibeconsole-xbox/003-051"), None);
+        assert_eq!(
+            service.0.to_str(),
+            Some("/run/vibeconsole-xbox/003-051/sock")
+        );
+        assert_eq!((service.1, service.2), (None, 0o666));
+    }
+
+    #[test]
     fn the_socket_gives_the_newest_request_and_goes_when_dropped() {
         use std::os::unix::fs::PermissionsExt;
         let name = format!("vibeconsole-triggers-{}.sock", std::process::id());
         let path = std::env::temp_dir().join(name);
         // Left behind by a driver that was killed: replaced.
         drop(UnixDatagram::bind(&path).unwrap());
-        let requests = Requests::listen(&path, None).unwrap();
+        let requests = Requests::listen(&path, None, 0o600).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "no group: only its owner");
         assert_eq!(requests.newest(), None);

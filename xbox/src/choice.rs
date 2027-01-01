@@ -4,7 +4,7 @@ use std::{fmt, fs, io, path::Path};
 /// Held while a driver runs.
 pub const LOCK: &str = "/run/vibeconsole-xbox.lock";
 
-const USAGE: &str = "use --list, or --serial <serial> or --port <port> to choose a controller (--check only checks them, --trace prints every transfer)";
+const USAGE: &str = "use --list, or --serial <serial> or --port <port> to choose a controller (--check only checks them, --trace prints every transfer); or install or uninstall alone, for the service";
 
 /// Which controller to take.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,6 +15,8 @@ pub enum Which {
     Serial(String),
     /// The USB port as sysfs names it, e.g. `3-4.1`.
     Port(String),
+    /// The USB bus and device number, as the service's instance is named, e.g. `003-051`.
+    Device(u8, u8),
 }
 
 #[derive(Debug, Default)]
@@ -23,6 +25,8 @@ pub struct Options {
     pub list: bool,
     /// Only say whether the driver could start: the arguments, the controller, no other driver.
     pub check: bool,
+    /// v9 ticket 70, after the service: give the controller to the kernel driver if it has none.
+    pub hand_back: bool,
     pub which: Which,
 }
 
@@ -31,7 +35,7 @@ pub struct Options {
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options::default();
     while let Some(arg) = args.next() {
-        let which: fn(String) -> Which = match arg.as_str() {
+        let which: fn(String) -> Result<Which, String> = match arg.as_str() {
             "--list" => {
                 options.list = true;
                 continue;
@@ -40,9 +44,14 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> 
                 options.check = true;
                 continue;
             }
+            "--hand-back" => {
+                options.hand_back = true;
+                continue;
+            }
             "--trace" => continue, // read where transfers are made
-            "--serial" => Which::Serial,
-            "--port" => Which::Port,
+            "--device" => device,
+            "--serial" => |v| Ok(Which::Serial(v)),
+            "--port" => |v| Ok(Which::Port(v)),
             _ => return Err(format!("arguments: {arg:?} is unknown; {USAGE}")),
         };
         let value = (args.next())
@@ -51,12 +60,22 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> 
         if options.which != Which::First {
             return Err(format!("arguments: choose one controller once; {USAGE}"));
         }
-        options.which = which(value);
+        options.which = which(value)?;
     }
     if options.list && options.which != Which::First {
         return Err(format!("arguments: --list takes no controller; {USAGE}"));
     }
+    if options.hand_back && !matches!(options.which, Which::Device(..)) {
+        return Err(format!("arguments: --hand-back needs --device; {USAGE}"));
+    }
     Ok(options)
+}
+
+/// `--device`'s value, e.g. `003-051`.
+fn device(value: String) -> Result<Which, String> {
+    (value.split_once('-'))
+        .and_then(|(bus, device)| Some(Which::Device(bus.parse().ok()?, device.parse().ok()?)))
+        .ok_or_else(|| format!("arguments: --device {value:?} is not like 003-051; {USAGE}"))
 }
 
 /// An Xbox controller on USB.
@@ -95,6 +114,7 @@ pub fn choose(found: &[Found], which: &Which) -> Result<usize, String> {
             Which::First => true,
             Which::Serial(serial) => f.serial.as_ref() == Some(serial),
             Which::Port(port) => f.port == *port,
+            Which::Device(bus, device) => (f.bus, f.device) == (*bus, *device),
         })
         .map(|(i, _)| i)
         .collect::<Vec<_>>();
@@ -102,6 +122,9 @@ pub fn choose(found: &[Found], which: &Which) -> Result<usize, String> {
         (Which::First, [first, ..]) | (_, [first]) => return Ok(*first),
         (Which::Serial(serial), []) => format!("no Xbox controller with serial {serial}"),
         (Which::Port(port), []) => format!("no Xbox controller on port {port}"),
+        (Which::Device(bus, device), []) => {
+            format!("no Xbox controller on USB bus {bus} device {device}")
+        }
         _ => "more than one Xbox controller has that serial; use --port".into(),
     };
     let list = (found.iter())
@@ -153,13 +176,15 @@ mod tests {
 
     #[test]
     fn a_controller_is_chosen_by_serial_or_port_or_is_the_first() {
-        let two = [found("3-4.1", Some("AAA1")), found("3-4.2", Some("BBB2"))];
+        let mut two = [found("3-4.1", Some("AAA1")), found("3-4.2", Some("BBB2"))];
+        two[1].device = 13;
         for (line, chosen) in [
             ("", 0),
             ("--trace", 0),
             ("--serial BBB2", 1),
             ("--trace --serial AAA1", 0),
             ("--port 3-4.2", 1),
+            ("--device 003-013", 1),
         ] {
             let which = args(line).unwrap().which;
             assert_eq!(choose(&two, &which), Ok(chosen), "{line}");
@@ -215,6 +240,10 @@ mod tests {
             "--serial AAA1 --port 3-1",
             "--serial AAA1 --serial BBB2",
             "--list --serial AAA1",
+            "--device 3",
+            "--device 003-999",
+            "--hand-back",
+            "--hand-back --port 3-1",
         ] {
             let error = args(line).err().unwrap_or_else(|| panic!("{line}: taken"));
             assert!(error.starts_with("arguments: "), "{line}: {error}");

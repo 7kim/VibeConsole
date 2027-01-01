@@ -14515,6 +14515,32 @@ fn xbox_driver_page_shows_the_link_and_reads_the_driver_back() {
         ui.ran
     );
 
+    // v9 ticket 70: VibeConsole's own driver, held through usbfs: nothing to switch.
+    let own = sys("own", "virtual", "0003", "none");
+    std::fs::remove_file(own.join("devices/virtual/driver")).unwrap();
+    let held = own.join("bus/usb/drivers/usbfs/3-4:1.0");
+    std::fs::create_dir_all(&held).unwrap();
+    for (file, text) in [("Class", "ff"), ("SubClass", "47"), ("Protocol", "d0")] {
+        std::fs::write(held.join(format!("bInterface{file}")), text).unwrap();
+    }
+    let mut ui = Script {
+        keys: tuning(&[Enter]).into(),
+        sys: Some(own),
+        ..Default::default()
+    };
+    settings_menu(&mut ui, &path).unwrap();
+    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+    let shown = |text: &str| ui.screens.iter().any(|s| s.contains(text));
+    assert!(
+        shown("Xbox driver: VibeConsole's own driver (USB"),
+        "{:?}",
+        ui.screens
+    );
+    assert!(shown(
+        "Xbox driver on USB: VibeConsole's own driver in use. Nothing to switch"
+    ));
+    assert!(ui.ran.is_empty(), "nothing runs: {:?}", ui.ran);
+
     // USB: xpad in use, xpad and xone offered.
     let usb = sys("usb", "usb2/2-1:1.0", "0003", "xpad");
     let mut ui = Script {

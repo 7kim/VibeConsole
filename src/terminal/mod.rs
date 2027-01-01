@@ -14138,8 +14138,8 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
     let driver = loop {
         let (link, now) = ui.xbox_link();
         // v7.9 tickets 70, 134: Bluetooth and the dongle (xone only) have nothing to switch.
-        if let Some(fixed @ (Link::Bluetooth | Link::UsbDongle)) = link {
-            let text = fixed_link_text(fixed, now.as_deref());
+        // v9 ticket 70: nor has VibeConsole's own driver.
+        if let Some(text) = nothing_to_switch(link, now.as_deref()) {
             choose(ui, &text, &strings(&["Back"]))?;
             return Ok(());
         }
@@ -14258,11 +14258,21 @@ fn helper_skipped(ui: &impl Ui, page: &str) -> Option<String> {
     }
 }
 /// v7.9 tickets 16, 70, 134: what the driver page and `xbox-driver-switch` say on Bluetooth and
-/// the dongle, where there is nothing to switch.
-fn fixed_link_text(fixed: crate::gamepad::Link, driver: Option<&str>) -> String {
-    use crate::gamepad::Link;
+/// the dongle, where there is nothing to switch. v9 ticket 70: and with VibeConsole's own
+/// driver. None: xpad and xone can be switched.
+fn nothing_to_switch(link: Option<crate::gamepad::Link>, driver: Option<&str>) -> Option<String> {
+    use crate::gamepad::{Link, OWN_DRIVER};
+    if driver == Some(OWN_DRIVER) {
+        return Some(format!(
+            "Xbox driver on USB: {OWN_DRIVER} in use. Nothing to switch, and nothing to rebuild \
+             after a kernel update. It has no headset sound, and agent states can't change the \
+             Xbox button light. To go back to xpad or xone: sudo vibeconsole-xbox uninstall in a \
+             terminal, or Ctrl+C where you started it by hand."
+        ));
+    }
     let driver = driver.unwrap_or("an unknown driver");
-    match fixed {
+    Some(match link? {
+        Link::Usb => return None,
         Link::Bluetooth => {
             let only = if driver == "xpadneo" {
                 ", the only Bluetooth driver installed"
@@ -14274,12 +14284,12 @@ fn fixed_link_text(fixed: crate::gamepad::Link, driver: Option<&str>) -> String 
                  Bluetooth; plug in the USB cable to choose xpad or xone."
             )
         }
-        _ => format!(
+        Link::UsbDongle => format!(
             "Xbox driver on the USB dongle: {driver} in use. The dongle works only with \
              xone, so there is nothing to switch; plug in the USB cable to choose xpad or \
              xone."
         ),
-    }
+    })
 }
 /// v7 ticket 129, v7.9 tickets 243, 244: run the switch (the helper once set up, else
 /// `pkexec <exe> xbox-driver <driver>`), then wait up to [`SWITCH_WAIT`] for the new driver,
@@ -14398,8 +14408,8 @@ fn switch_command(
         );
     }
     let (link, now) = ui.xbox_link();
-    if let Some(fixed @ (Link::Bluetooth | Link::UsbDongle)) = link {
-        return Ok(fixed_link_text(fixed, now.as_deref()));
+    if let Some(text) = nothing_to_switch(link, now.as_deref()) {
+        return Ok(text);
     }
     if now.as_deref() == Some(driver) {
         return Ok(format!(

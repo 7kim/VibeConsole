@@ -27,21 +27,44 @@ pub fn switch_driver_here(driver: &str, log: &mut dyn FnMut(&str)) -> crate::Res
 /// v9 ticket 68: where VibeConsole's own Xbox driver listens while it holds a controller
 /// (`xbox/src/triggers.rs`, which reads what [`ask_triggers`] sends; the two programs share no
 /// code).
-pub(crate) const DRIVER_SOCKET: &str = "/run/vibeconsole-xbox.sock";
-/// Asks the driver at `socket` for both triggers at `percent` for `ms`; false: not running.
-pub(crate) fn ask_triggers(
-    socket: &std::path::Path,
-    percent: u8,
-    ms: u64,
-) -> std::io::Result<bool> {
+/// In this folder: `vibeconsole-xbox.sock` when run by hand, and (v9 ticket 70) `sock` in
+/// `vibeconsole-xbox/<controller>/` for each controller its service holds.
+pub(crate) const DRIVER_RUN: &str = "/run";
+/// Asks every driver listening in `run` for both triggers at `percent` for `ms`; false: none is
+/// running. An error only when none took it.
+pub(crate) fn ask_triggers(run: &std::path::Path, percent: u8, ms: u64) -> std::io::Result<bool> {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
     let client = std::os::unix::net::UnixDatagram::unbound()?;
     client.set_nonblocking(true)?;
-    match client.send_to(format!("triggers {percent} {ms}").as_bytes(), socket) {
-        Ok(_) => Ok(true),
-        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => Ok(false),
-        Err(e) => Err(e),
+    let service = std::fs::read_dir(run.join("vibeconsole-xbox"));
+    let service = (service.into_iter().flatten().flatten()).map(|e| e.path().join("sock"));
+    let (mut sent, mut failed) = (false, None);
+    for socket in std::iter::once(run.join("vibeconsole-xbox.sock")).chain(service) {
+        match client.send_to(format!("triggers {percent} {ms}").as_bytes(), &socket) {
+            Ok(_) => sent = true,
+            Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => {}
+            Err(e) => {
+                let named = format!("{}: {e}", socket.display());
+                failed = Some(std::io::Error::new(e.kind(), named));
+            }
+        }
     }
+    match failed {
+        Some(e) if !sent => Err(e),
+        _ => Ok(sent),
+    }
+}
+/// v9 ticket 70: what the link and driver lines call VibeConsole's own Xbox driver.
+pub const OWN_DRIVER: &str = "VibeConsole's own driver";
+/// Whether a program (usbfs) holds an Xbox controller's GIP interface (ff/47/d0) in `sys`.
+fn own_driver_holds_one(sys: &std::path::Path) -> bool {
+    let held = std::fs::read_dir(sys.join("bus/usb/drivers/usbfs"));
+    held.into_iter().flatten().flatten().any(|interface| {
+        let is = |file: &str, value: &str| input_text(&interface.path(), file) == value;
+        is("bInterfaceClass", "ff")
+            && is("bInterfaceSubClass", "47")
+            && is("bInterfaceProtocol", "d0")
+    })
 }
 /// USB drivers in /sys that have a device bound now.
 pub fn bound_drivers() -> Vec<&'static str> {
@@ -121,7 +144,10 @@ pub fn link_at(
                 .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .filter(|d| !d.starts_with("xone-gip-")) // xone's per-device part, not the link
                 .collect::<Vec<_>>();
-            link(bus, &drivers)
+            // v9 ticket 70: our driver's virtual controller has the USB bus and no driver in /sys.
+            let (link, driver) = link(bus, &drivers);
+            let own = link == Some(Link::Usb) && driver.is_none() && own_driver_holds_one(sys);
+            (link, if own { Some(OWN_DRIVER.into()) } else { driver })
         }
         None => (None, None),
     }

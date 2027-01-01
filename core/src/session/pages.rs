@@ -1003,6 +1003,9 @@ pub fn tuning_rows(
                 "Xbox driver: {} (USB dongle; the dongle needs xone)",
                 driver.as_deref().unwrap_or("unknown")
             ),
+            (Some(link), Some(driver)) if driver == crate::gamepad::OWN_DRIVER => {
+                format!("Xbox driver: {driver} ({link})")
+            }
             (link, Some(driver)) => format!(
                 "Xbox driver: {driver} ({}; xpad is the default)",
                 link.unwrap_or(crate::gamepad::Link::Usb)

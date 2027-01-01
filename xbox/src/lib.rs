@@ -4,4 +4,5 @@
 pub mod choice;
 pub mod gip;
 pub mod pad;
+pub mod service;
 pub mod triggers;

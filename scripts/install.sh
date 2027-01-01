@@ -37,3 +37,7 @@ if [ "$restart" = 1 ]; then
     sleep 2
     echo "Login service: $(systemctl --user is-active "$unit")"
 fi
+# v9 ticket 70: the Xbox driver's service runs its own copy, which only root can replace.
+if [ -f /usr/local/bin/vibeconsole-xbox ] && ! cmp -s target/release/vibeconsole-xbox /usr/local/bin/vibeconsole-xbox; then
+    echo "The Xbox driver's service runs an older build; to update it: sudo $PWD/target/release/vibeconsole-xbox install"
+fi

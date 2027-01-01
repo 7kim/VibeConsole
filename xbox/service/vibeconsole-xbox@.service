@@ -1,0 +1,48 @@
+# Written by `vibeconsole-xbox install`; `sudo vibeconsole-xbox uninstall` removes it.
+# One for each Xbox controller on the cable, started by udev: %i is its USB bus and device,
+# e.g. 003-051, for /dev/bus/usb/003/051.
+[Unit]
+Description=VibeConsole Xbox driver (USB %I)
+BindsTo=dev-bus-usb-%i.device
+After=dev-bus-usb-%i.device
+# After 5 crashes in a minute it stays off, and the kernel's driver keeps the controller.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+User=vibeconsole-xbox
+# `+`: as root. The account gets /dev/uinput, where the virtual controller is made, and no group.
+ExecStartPre=+setfacl -m u:vibeconsole-xbox:rw /dev/uinput
+ExecStart=/usr/local/bin/vibeconsole-xbox --device %i
+# The driver's own watcher hands the controller back; this covers a killed watcher.
+ExecStopPost=/usr/local/bin/vibeconsole-xbox --hand-back --device %i
+Restart=on-failure
+RestartSec=1
+TimeoutStopSec=20
+RuntimeDirectory=vibeconsole-xbox/%i
+
+# The only devices it can open: this controller and /dev/uinput.
+DevicePolicy=closed
+DeviceAllow=/dev/bus/usb/%I rw
+DeviceAllow=/dev/uinput rw
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

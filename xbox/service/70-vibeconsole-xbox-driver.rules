@@ -1,0 +1,5 @@
+# Written by `vibeconsole-xbox install`; `sudo vibeconsole-xbox uninstall` removes it.
+# Gives the driver's account the Xbox controller on the cable and starts the driver for it.
+# Only the model the driver has run on (Series X|S, 045e:0b12); others stay with their kernel
+# driver. ff47d0 is its controller protocol (GIP).
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="0b12", ENV{ID_USB_INTERFACES}=="*:ff47d0:*", GROUP="vibeconsole-xbox", MODE="0664", TAG+="systemd", ENV{SYSTEMD_WANTS}+="vibeconsole-xbox@$env{BUSNUM}-$env{DEVNUM}.service"
