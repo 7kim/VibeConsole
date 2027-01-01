@@ -44,6 +44,8 @@ pub trait Outside {
     /// Whether the login service is enabled; None: it can't be asked.
     fn login_on(&mut self) -> Option<bool>;
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>);
+    /// v9 ticket 210: each controller's driver, when two differ.
+    fn mixed_drivers(&self) -> Vec<String>;
     /// Whether VibeConsole's Xbox light rule is installed.
     fn light_rule(&self) -> bool;
     /// Where `tool` keeps its hooks.
@@ -452,7 +454,12 @@ impl Pages {
             self.done_names.clear();
         }
         if tab == 6 {
-            self.tuning_rows = tuning_rows(&config, outside.xbox_link(), outside.light_rule());
+            self.tuning_rows = tuning_rows(
+                &config,
+                outside.xbox_link(),
+                &outside.mixed_drivers(),
+                outside.light_rule(),
+            );
         }
         if tab == 8
             && self

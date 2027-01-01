@@ -291,17 +291,16 @@ pub enum LedPattern {
     ChargingBlink = 0x04,
     RampToLevel = 0x0D,
 }
+/// What the Guide button shows. `pattern` is GIP's byte: [`LedPattern`]'s, or 8 and 9, the slow
+/// and fast fades the user's Series X|S showed on xone (v7 tickets 86 and 133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Led {
+    pub pattern: u8,
+    pub intensity: u8,
+}
 /// Intensity is 0–47 (the spec's range).
-pub fn guide_led(seq: u8, pattern: LedPattern, intensity: u8) -> [u8; 7] {
-    [
-        0x0A,
-        0x20,
-        seq,
-        0x03,
-        0x00,
-        pattern as u8,
-        intensity.min(47),
-    ]
+pub fn guide_led(seq: u8, Led { pattern, intensity }: Led) -> [u8; 7] {
+    [0x0A, 0x20, seq, 0x03, 0x00, pattern, intensity.min(47)]
 }
 
 /// §3.1.5.6.1: the four motors, each 0–100 %, for `duration` × 10 ms (0 stops them all).
@@ -753,15 +752,12 @@ mod tests {
         assert_eq!(set_state(4, State::Start), [0x05, 0x20, 4, 0x01, 0x00]);
         assert_eq!(set_state(5, State::Off), [0x05, 0x20, 5, 0x01, 0x04]);
         assert_eq!(set_state(6, State::Reset), [0x05, 0x20, 6, 0x01, 0x07]);
-        assert_eq!(
-            guide_led(6, LedPattern::On, 20),
-            [0x0A, 0x20, 6, 0x03, 0x00, 0x01, 20]
-        );
-        assert_eq!(
-            guide_led(6, LedPattern::On, 99)[6],
-            47,
-            "intensity tops out at 47"
-        );
+        let on = |intensity| Led {
+            pattern: LedPattern::On as u8,
+            intensity,
+        };
+        assert_eq!(guide_led(6, on(20)), [0x0A, 0x20, 6, 0x03, 0x00, 0x01, 20]);
+        assert_eq!(guide_led(6, on(99))[6], 47, "intensity tops out at 47");
         let rumble = Rumble {
             left_trigger: 10,
             right_trigger: 20,

@@ -1,5 +1,6 @@
 //! v9 ticket 68: the trigger motors, which Linux's force feedback can't ask for. VibeConsole
 //! asks for a pulse on a local socket; it plays beside a game's own rumble and never changes it.
+//! v9 ticket 208: and for the Xbox button's light, on the same socket.
 use crate::{gip, pad};
 use std::io;
 use std::os::unix::net::UnixDatagram;
@@ -10,9 +11,15 @@ use std::time::{Duration, Instant};
 /// put a socket here first.
 pub const SOCKET: &str = "/run/vibeconsole-xbox.sock";
 
+/// The light while nobody asks for another: steady, at the brightness xone starts with.
+pub const LIGHT: gip::Led = gip::Led {
+    pattern: gip::LedPattern::On as u8,
+    intensity: 20,
+};
+
 /// Where this driver listens, and who may ask: by hand, root's [`SOCKET`] and the group of the
 /// user who ran sudo. v9 ticket 70, as the service: `sock` in its own runtime folder, and every
-/// local user, as it starts before anyone logs in. All they can ask for is a [`Pulse`].
+/// local user, as it starts before anyone logs in. All they can ask for is a [`Request`].
 pub fn place(runtime: Option<PathBuf>, sudo_group: Option<u32>) -> (PathBuf, Option<u32>, u32) {
     match runtime {
         Some(dir) => (dir.join("sock"), None, 0o666),
@@ -31,19 +38,34 @@ pub struct Pulse {
     pub length: Duration,
 }
 
-/// One datagram, `triggers <percent 0-100> <ms 0-6000>`; None for anything else.
-pub fn parse(datagram: &[u8]) -> Option<Pulse> {
-    let mut words = std::str::from_utf8(datagram).ok()?.split(' ');
-    let (Some("triggers"), Some(percent), Some(ms), None) =
-        (words.next(), words.next(), words.next(), words.next())
-    else {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Pulse(Pulse),
+    /// v9 ticket 208: the Xbox button's light.
+    Light(gip::Led),
+}
+
+/// One datagram, `triggers <percent 0-100> <ms 0-6000>` or `light <pattern> <brightness 0-50>`
+/// (patterns 0-4, 8 and 9; the range is xone's); None for anything else.
+pub fn parse(datagram: &[u8]) -> Option<Request> {
+    let words = std::str::from_utf8(datagram).ok()?;
+    let [kind, first, second] = words.split(' ').collect::<Vec<_>>()[..] else {
         return None;
     };
-    let (percent, ms): (u8, u16) = (percent.parse().ok()?, ms.parse().ok()?);
-    (percent <= 100 && ms <= LONGEST_MS).then(|| Pulse {
-        percent,
-        length: Duration::from_millis(u64::from(ms)),
-    })
+    let (first, second): (u8, u16) = (first.parse().ok()?, second.parse().ok()?);
+    match kind {
+        "triggers" if first <= 100 && second <= LONGEST_MS => Some(Request::Pulse(Pulse {
+            percent: first,
+            length: Duration::from_millis(u64::from(second)),
+        })),
+        "light" if matches!(first, 0..=4 | 8 | 9) && second <= 50 => {
+            Some(Request::Light(gip::Led {
+                pattern: first,
+                intensity: second as u8,
+            }))
+        }
+        _ => None,
+    }
 }
 
 /// The socket, removed when dropped.
@@ -72,17 +94,21 @@ impl Requests {
         Ok(requests)
     }
 
-    /// The newest valid request waiting, if any. Reads a few at a time, so a flood can't hold up
+    /// The newest valid pulse and light waiting, if any. Reads a few at a time, so a flood can't hold up
     /// the controller.
-    pub fn newest(&self) -> Option<Pulse> {
-        let mut newest = None;
+    pub fn newest(&self) -> (Option<Pulse>, Option<gip::Led>) {
+        let mut newest = (None, None);
         for _ in 0..16 {
             // Longer than any request: a cut-off datagram never parses.
             let mut buffer = [0; 64];
             let Ok(n) = self.socket.recv(&mut buffer) else {
                 break;
             };
-            newest = parse(&buffer[..n]).or(newest);
+            match parse(&buffer[..n]) {
+                Some(Request::Pulse(pulse)) => newest.0 = Some(pulse),
+                Some(Request::Light(light)) => newest.1 = Some(light),
+                None => {}
+            }
         }
         newest
     }
@@ -157,19 +183,41 @@ mod tests {
         bytes[6..].try_into().unwrap()
     }
 
+    fn pulse(request: &[u8]) -> Pulse {
+        match parse(request) {
+            Some(Request::Pulse(pulse)) => pulse,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_light_request_is_the_controllers_light_message() {
+        for (request, pattern, intensity) in [
+            ("light 1 20", 1, 20),
+            ("light 4 0", 4, 0),
+            ("light 9 50", 9, 47),
+        ] {
+            let Some(Request::Light(led)) = parse(request.as_bytes()) else {
+                panic!("{request}");
+            };
+            let sent = gip::guide_led(5, led);
+            assert_eq!(sent, [0x0A, 0x20, 5, 3, 0, pattern, intensity], "{request}");
+        }
+    }
+
     #[test]
     fn a_trigger_pulse_plays_both_triggers_then_stops() {
         let start = Instant::now();
         let mut motors = Motors::default();
-        motors.pulse(parse(b"triggers 61 300").unwrap(), start);
+        motors.pulse(pulse(b"triggers 61 300"), start);
         assert_eq!(sent(&motors), [61, 61, 0, 0, 0xFF, 0, 0xFF]);
         assert!(!motors.expire(start + Duration::from_millis(299)));
         assert!(motors.expire(start + Duration::from_millis(300)));
         assert_eq!(sent(&motors), [0; 7], "the stop");
         assert!(!motors.expire(start + Duration::from_secs(9)), "sent once");
         // VibeConsole's own stop (pause, quit) ends a pulse early.
-        motors.pulse(parse(b"triggers 100 6000").unwrap(), start);
-        motors.pulse(parse(b"triggers 0 0").unwrap(), start);
+        motors.pulse(pulse(b"triggers 100 6000"), start);
+        motors.pulse(pulse(b"triggers 0 0"), start);
         assert!(motors.expire(start));
         assert_eq!(sent(&motors), [0; 7]);
     }
@@ -181,7 +229,7 @@ mod tests {
         let mut motors = Motors::default();
         motors.game(1, u16::MAX, 0x8000, Some(at(1000)));
         assert_eq!(sent(&motors), [0, 0, 100, 50, 0xFF, 0, 0xFF]);
-        motors.pulse(parse(b"triggers 30 300").unwrap(), start);
+        motors.pulse(pulse(b"triggers 30 300"), start);
         assert_eq!(sent(&motors), [30, 30, 100, 50, 0xFF, 0, 0xFF]);
         assert!(motors.expire(at(300)));
         assert_eq!(sent(&motors), [0, 0, 100, 50, 0xFF, 0, 0xFF]);
@@ -189,7 +237,7 @@ mod tests {
         assert_eq!(sent(&motors), [0; 7]);
         // The game stops first: the pulse plays on.
         motors.game(1, u16::MAX, 0, None);
-        motors.pulse(parse(b"triggers 30 300").unwrap(), start);
+        motors.pulse(pulse(b"triggers 30 300"), start);
         motors.game(1, 0, 0, None);
         assert_eq!(sent(&motors), [30, 30, 0, 0, 0xFF, 0, 0xFF]);
     }
@@ -231,6 +279,13 @@ mod tests {
             "triggers 50 300 1",
             "triggers 50 300\n",
             "motors 50 300",
+            "light",
+            "light 1",
+            "light 5 20",
+            "light 13 20",
+            "light 1 51",
+            "light -1 20",
+            "light 1 20 1",
         ] {
             assert_eq!(parse(bad.as_bytes()), None, "{bad:?}");
         }
@@ -260,14 +315,25 @@ mod tests {
         let requests = Requests::listen(&path, None, 0o600).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "no group: only its owner");
-        assert_eq!(requests.newest(), None);
+        assert_eq!(requests.newest(), (None, None));
         let client = UnixDatagram::unbound().unwrap();
         let too_long = format!("triggers 50 300{}", " ".repeat(200));
-        for text in ["triggers 30 300", "triggers 61 900", "junk", &too_long] {
+        for text in [
+            "triggers 30 300",
+            "light 4 20",
+            "triggers 61 900",
+            "junk",
+            &too_long,
+        ] {
             client.send_to(text.as_bytes(), &path).unwrap();
         }
-        assert_eq!(requests.newest(), parse(b"triggers 61 900"));
-        assert_eq!(requests.newest(), None);
+        let light = gip::Led {
+            pattern: 4,
+            intensity: 20,
+        };
+        let newest = (Some(pulse(b"triggers 61 900")), Some(light));
+        assert_eq!(requests.newest(), newest);
+        assert_eq!(requests.newest(), (None, None));
         drop(requests);
         assert!(!path.exists());
     }

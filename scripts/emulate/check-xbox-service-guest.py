@@ -98,6 +98,11 @@ def first():
     time.sleep(0.5)
     ok("any user's trigger pulse plays", "0f 2a 2a 00 00" in sh("cat /run/xbox-usb.log"), sh("tail -n 5 /run/xbox-usb.log"))
 
+    sh(f"runuser -u nobody -- python3 -c \"import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.sendto(b'light 77 20', '{socks[0]}'); s.sendto(b'light 4 30', '{socks[0]}')\"")
+    time.sleep(0.5)
+    lights = [l[9:] for l in sh("cat /run/xbox-usb.log").splitlines() if l.startswith("0a 20")]
+    ok("any user's light request shows, one out of range doesn't", lights[-2:] == ["03 00 01 14", "03 00 04 1e"], lights)
+
     # In the service's own sandbox and account: every device node it can open.
     drop = pathlib.Path("/run/systemd/system/vibeconsole-xbox@.service.d/probe.conf")
     drop.parent.mkdir(parents=True)

@@ -50,7 +50,7 @@ impl Desk {
                 .unwrap(),
         );
         ui.lights.button_light =
-            Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+            Some(crate::gamepad::ButtonLight::open(&dir.join("leds"), &dir).unwrap());
         let leds = Arc::new(Mutex::new(Vec::new()));
         let seen = leds.clone();
         let led = crate::keyboard::Led::new(

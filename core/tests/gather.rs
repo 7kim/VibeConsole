@@ -42,6 +42,9 @@ impl Outside for Fake {
     fn xbox_link(&self) -> (Option<Link>, Option<String>) {
         (None, None)
     }
+    fn mixed_drivers(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn light_rule(&self) -> bool {
         false
     }

@@ -29,17 +29,34 @@ pub fn switch_driver_here(driver: &str, log: &mut dyn FnMut(&str)) -> crate::Res
 /// code).
 /// In this folder: `vibeconsole-xbox.sock` when run by hand, and (v9 ticket 70) `sock` in
 /// `vibeconsole-xbox/<controller>/` for each controller its service holds.
-pub(crate) const DRIVER_RUN: &str = "/run";
+pub const DRIVER_RUN: &str = "/run";
+/// Where each driver in `run` listens; one that was killed by hand may have left its socket.
+pub(crate) fn driver_sockets(run: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let service = std::fs::read_dir(run.join("vibeconsole-xbox"));
+    let service = (service.into_iter().flatten().flatten()).map(|e| e.path().join("sock"));
+    std::iter::once(run.join("vibeconsole-xbox.sock"))
+        .chain(service)
+        .filter(|socket| socket.exists())
+        .collect()
+}
+/// v9 ticket 208: a driver's socket, connected, to ask for its controller's button light.
+/// Connecting sends nothing.
+pub(crate) fn driver_at(
+    socket: &std::path::Path,
+) -> std::io::Result<std::os::unix::net::UnixDatagram> {
+    let client = std::os::unix::net::UnixDatagram::unbound()?;
+    client.set_nonblocking(true)?;
+    client.connect(socket)?;
+    Ok(client)
+}
 /// Asks every driver listening in `run` for both triggers at `percent` for `ms`; false: none is
 /// running. An error only when none took it.
 pub(crate) fn ask_triggers(run: &std::path::Path, percent: u8, ms: u64) -> std::io::Result<bool> {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
     let client = std::os::unix::net::UnixDatagram::unbound()?;
     client.set_nonblocking(true)?;
-    let service = std::fs::read_dir(run.join("vibeconsole-xbox"));
-    let service = (service.into_iter().flatten().flatten()).map(|e| e.path().join("sock"));
     let (mut sent, mut failed) = (false, None);
-    for socket in std::iter::once(run.join("vibeconsole-xbox.sock")).chain(service) {
+    for socket in driver_sockets(run) {
         match client.send_to(format!("triggers {percent} {ms}").as_bytes(), &socket) {
             Ok(_) => sent = true,
             Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => {}
@@ -56,6 +73,12 @@ pub(crate) fn ask_triggers(run: &std::path::Path, percent: u8, ms: u64) -> std::
 }
 /// v9 ticket 70: what the link and driver lines call VibeConsole's own Xbox driver.
 pub const OWN_DRIVER: &str = "VibeConsole's own driver";
+/// [`mixed_drivers`] as the lines the driver page and `xbox-driver-switch` add.
+pub fn mixed_text(mixed: &[String]) -> String {
+    (mixed.iter().zip(1..))
+        .map(|(driver, n)| format!("\nController {n}: {driver}"))
+        .collect()
+}
 /// Whether a program (usbfs) holds an Xbox controller's GIP interface (ff/47/d0) in `sys`.
 fn own_driver_holds_one(sys: &std::path::Path) -> bool {
     let held = std::fs::read_dir(sys.join("bus/usb/drivers/usbfs"));
@@ -136,43 +159,77 @@ pub fn link_at(
     vendor: u16,
     product: u16,
 ) -> (Option<Link>, Option<String>) {
-    match input_dir(sys, name, vendor, product) {
-        Some((dir, bus)) => {
-            let drivers = dir
-                .ancestors()
-                .filter_map(|a| std::fs::read_link(a.join("driver")).ok())
-                .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .filter(|d| !d.starts_with("xone-gip-")) // xone's per-device part, not the link
-                .collect::<Vec<_>>();
-            // v9 ticket 70: our driver's virtual controller has the USB bus and no driver in /sys.
-            let (link, driver) = link(bus, &drivers);
-            let own = link == Some(Link::Usb) && driver.is_none() && own_driver_holds_one(sys);
-            (link, if own { Some(OWN_DRIVER.into()) } else { driver })
-        }
-        None => (None, None),
-    }
+    input_dir(sys, name, vendor, product).map_or((None, None), |(dir, bus)| link_of(sys, &dir, bus))
+}
+/// [`link`] for the input at `dir` (canonical) on `bus`.
+fn link_of(
+    sys: &std::path::Path,
+    dir: &std::path::Path,
+    bus: u16,
+) -> (Option<Link>, Option<String>) {
+    let drivers = dir
+        .ancestors()
+        .filter_map(|a| std::fs::read_link(a.join("driver")).ok())
+        .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|d| !d.starts_with("xone-gip-")) // xone's per-device part, not the link
+        .collect::<Vec<_>>();
+    // v9 ticket 70: our driver's virtual controller has the USB bus and no driver in /sys.
+    let (link, driver) = link(bus, &drivers);
+    let own = link == Some(Link::Usb) && driver.is_none() && own_driver_holds_one(sys);
+    (link, if own { Some(OWN_DRIVER.into()) } else { driver })
 }
 /// v7.9 ticket 16: [`link_at`] for the first Xbox controller in `sys` (`/sys`), for the
 /// driver page: on Bluetooth the driver comes from the HID side (xpadneo, microsoft,
 /// hid-generic), on USB from the USB side. Its input devices share one parent, so any will do.
+///
+/// v9 ticket 210: with several, the first on a driver the page can switch, else the first.
 pub fn xbox_link(sys: &std::path::Path) -> (Option<Link>, Option<String>) {
-    let mut inputs = std::fs::read_dir(sys.join("class/input"))
-        .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    inputs.sort();
-    for input in inputs {
-        let read = |f: &str| {
-            std::fs::read_to_string(input.join(f))
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_default()
+    let links = xbox_links(sys);
+    let switchable = |(link, driver): &&(Option<Link>, Option<String>)| {
+        *link == Some(Link::Usb) && matches!(driver.as_deref(), Some("xpad" | "xone"))
+    };
+    let first = links.iter().find(switchable).or(links.first());
+    first.cloned().unwrap_or((None, None))
+}
+/// v9 ticket 210: the link and driver of each Xbox controller in `sys`.
+fn xbox_links(sys: &std::path::Path) -> Vec<(Option<Link>, Option<String>)> {
+    let (mut seen, mut links) = (Vec::new(), Vec::new());
+    for input in inputs(sys) {
+        let name = input_text(&input, "name");
+        let Ok(dir) = std::fs::canonicalize(&input) else {
+            continue;
         };
-        let name = read("name");
-        if name.contains("Xbox") && crate::ours(&name) {
-            let hex = |f: &str| u16::from_str_radix(&read(f), 16).unwrap_or(0);
-            return link_at(sys, &name, hex("id/vendor"), hex("id/product"));
+        // xpad writes "X-Box"; so does Steam for the virtual controllers it makes.
+        let program = dir.parent().is_some_and(|p| p.ends_with("virtual/input"));
+        let xbox = name.contains("Xbox") || (name.contains("X-Box") && !program);
+        if !(xbox && crate::ours(&name)) {
+            continue;
+        }
+        // One controller's inputs share its `input` folder; the virtual controllers of programs
+        // (our driver's) all share one, so each of those is its own.
+        let controller = match dir.parent() {
+            Some(parent) if !program => parent.to_owned(),
+            _ => dir.clone(),
+        };
+        if !seen.contains(&controller) {
+            seen.push(controller);
+            links.push(link_of(sys, &dir, input_id(&input, "id/bustype")));
         }
     }
-    (None, None)
+    links
+}
+/// v9 ticket 210: each controller's driver and link as text, when two of them differ; else
+/// nothing, as [`xbox_link`] says it all.
+pub fn mixed_drivers(sys: &std::path::Path) -> Vec<String> {
+    let links = xbox_links(sys);
+    if links.windows(2).all(|pair| pair[0] == pair[1]) {
+        return Vec::new();
+    }
+    let text = |(link, driver): (Option<Link>, Option<String>)| {
+        let driver = driver.as_deref().unwrap_or("an unknown driver").to_owned();
+        link.map_or(driver.clone(), |link| format!("{driver} ({link})"))
+    };
+    links.into_iter().map(text).collect()
 }
 /// The inputs in `sys` (`/sys`), by number: input3 before input10.
 pub(crate) fn inputs(sys: &std::path::Path) -> Vec<std::path::PathBuf> {

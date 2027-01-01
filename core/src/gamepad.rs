@@ -2878,20 +2878,25 @@ pub enum Light {
     Agent(crate::status::Light, u8),
 }
 
-/// The controller's own Xbox button light (v7 ticket 64), through xone's sysfs files:
+/// The controller's own Xbox button light (v7 ticket 64), through xone's sysfs files, or (v9
+/// ticket 208) the socket of VibeConsole's own driver, which takes the same modes. xone's files:
 /// `mode` (GIP: 0 off, 1 on, 2 fast blink, 3 blink, 4 slow blink, 8/9 fade) and
 /// `brightness`. xpad registers a light only for Xbox 360 pads (`xpad_led_probe`), so a
 /// Series controller on xpad has none and it's reported unavailable. Whatever the lights
 /// showed before comes back on drop: quit, error or a dropped session.
 pub struct ButtonLight {
-    /// Each light's folder with the mode and brightness it had at open.
+    /// Each light's folder (or its driver's socket) with the mode and brightness it had at open.
     saved: Vec<(std::path::PathBuf, String, String)>,
     shown: Option<Light>,
 }
 impl ButtonLight {
     /// Finds the lights and checks they can be written, without writing. Err is the reason
     /// the light is unavailable, ready to show.
-    pub fn open(leds: &std::path::Path) -> std::result::Result<Self, String> {
+    /// `run` is where VibeConsole's own driver listens ([`DRIVER_RUN`]).
+    pub fn open(
+        leds: &std::path::Path,
+        run: &std::path::Path,
+    ) -> std::result::Result<Self, String> {
         crate::keyboard::off_when_emulated("Xbox light").map_err(|e| e.to_string())?;
         let mut dirs = std::fs::read_dir(leds)
             .map(|entries| {
@@ -2902,14 +2907,29 @@ impl ButtonLight {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if dirs.is_empty() {
+        // One light that can't be used doesn't take another's away.
+        let (mut saved, mut unusable) = (Vec::new(), None);
+        for socket in driver_sockets(run) {
+            use std::io::ErrorKind::{ConnectionRefused, NotFound};
+            match driver_at(&socket) {
+                // The light that driver starts with (`LIGHT` in xbox/src/triggers.rs).
+                Ok(_) => saved.push((socket, "1".to_owned(), "20".to_owned())),
+                Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => {} // not running
+                Err(e) => {
+                    unusable = Some(format!(
+                        "Xbox button light: unavailable: {OWN_DRIVER}: {}: {e}",
+                        socket.display()
+                    ));
+                }
+            }
+        }
+        if dirs.is_empty() && saved.is_empty() && unusable.is_none() {
             return Err("Xbox button light: unavailable: no xone controller light \
                         (xpad has none for Xbox One/Series controllers; switch to xone in \
                         Settings → Xbox tuning)"
                 .into());
         }
         dirs.sort();
-        let mut saved = Vec::new();
         for dir in dirs {
             let read =
                 |file: &str| std::fs::read_to_string(dir.join(file)).map(|s| s.trim().to_owned());
@@ -2925,7 +2945,7 @@ impl ButtonLight {
                     saved.push((dir, mode, brightness));
                 }
                 _ => {
-                    return Err(format!(
+                    unusable = Some(format!(
                         "Xbox button light: unavailable: {} is not writable \
                          (Settings → Xbox tuning → Install the light rule gives your user its \
                          mode and brightness)",
@@ -2934,13 +2954,20 @@ impl ButtonLight {
                 }
             }
         }
-        Ok(Self { saved, shown: None })
+        match unusable {
+            Some(why) if saved.is_empty() => Err(why),
+            _ => Ok(Self { saved, shown: None }),
+        }
     }
     /// After a controller comes or goes: the lights there now, keeping the values found
     /// first for lights already known (they may show VibeConsole's mode by now). None when
     /// no light is left or usable.
-    pub fn reopen(old: Option<Self>, leds: &std::path::Path) -> Option<Self> {
-        let mut new = Self::open(leds).ok();
+    pub fn reopen(
+        old: Option<Self>,
+        leds: &std::path::Path,
+        run: &std::path::Path,
+    ) -> Option<Self> {
+        let mut new = Self::open(leds, run).ok();
         if let Some(mut old) = old {
             if let Some(new) = &mut new {
                 for (dir, mode, brightness) in &mut new.saved {
@@ -2956,14 +2983,17 @@ impl ButtonLight {
     }
     /// The line `doctor` and Xbox tuning show: available, or why not.
     pub fn status() -> String {
-        Self::open(std::path::Path::new(LEDS)).map_or_else(|why| why, |light| light.describe())
+        Self::open(LEDS.as_ref(), DRIVER_RUN.as_ref())
+            .map_or_else(|why| why, |light| light.describe())
     }
     pub fn describe(&self) -> String {
         let names = self
             .saved
             .iter()
-            .filter_map(|(dir, ..)| dir.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
+            .filter_map(|(dir, ..)| match dir.is_dir() {
+                true => dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+                false => Some(OWN_DRIVER.to_owned()),
+            })
             .collect::<Vec<_>>();
         format!("Xbox button light: available ({})", names.join(", "))
     }
@@ -3001,18 +3031,17 @@ impl ButtonLight {
         let write_brightness = brightness != shown_brightness(self.shown) || self.shown.is_none();
         // v7 ticket 114: every controller's light; one that fails (unplugged) is dropped and
         // the others keep showing. Only when none is left is it an error.
-        let mut failed = None;
+        let (mut failed, mut busy) = (None, false);
         self.saved.retain(|(dir, _, found)| {
             let level = brightness.as_deref().unwrap_or(found);
-            let result = std::fs::write(dir.join("mode"), mode).and_then(|()| {
-                if write_brightness {
-                    std::fs::write(dir.join("brightness"), level)
-                } else {
-                    Ok(())
-                }
-            });
+            let result = set_light(dir, mode, level, write_brightness);
             match result {
                 Ok(()) => true,
+                // Our driver's queue is full for a moment: asked again on the next call.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    busy = true;
+                    true
+                }
                 Err(e) => {
                     failed = Some(format!(
                         "Xbox button light: cannot set {}: {e}",
@@ -3025,7 +3054,9 @@ impl ButtonLight {
         if let (Some(error), true) = (failed, self.saved.is_empty()) {
             return Err(error.into());
         }
-        self.shown = Some(light);
+        if !busy {
+            self.shown = Some(light);
+        }
         Ok(())
     }
 }
@@ -3037,9 +3068,25 @@ impl Drop for ButtonLight {
             return;
         }
         for (dir, mode, brightness) in &self.saved {
-            let _ = std::fs::write(dir.join("mode"), mode);
-            let _ = std::fs::write(dir.join("brightness"), brightness);
+            let _ = set_light(dir, mode, brightness, true);
         }
+    }
+}
+/// One light's mode, and its brightness when `level_too`: our driver takes both at once.
+fn set_light(
+    at: &std::path::Path,
+    mode: &str,
+    level: &str,
+    level_too: bool,
+) -> std::io::Result<()> {
+    if at.ends_with("sock") || at.ends_with("vibeconsole-xbox.sock") {
+        let request = format!("light {mode} {level}");
+        return driver_at(at)?.send(request.as_bytes()).map(|_| ());
+    }
+    std::fs::write(at.join("mode"), mode)?;
+    match level_too {
+        true => std::fs::write(at.join("brightness"), level),
+        false => Ok(()),
     }
 }
 
@@ -3385,6 +3432,38 @@ mod tests {
             at("Ours", 0x0b12),
             (Some(Link::Usb), Some(OWN_DRIVER.into()))
         );
+        // v9 ticket 210: two controllers alike say nothing more, two that differ are both named,
+        // and the one that can be switched is the page's.
+        assert!(mixed_drivers(&root).is_empty(), "none is named Xbox");
+        let ours = "Microsoft Xbox Controller";
+        device(ours, "virtual/input/input7", "0003", "0b12", &[]);
+        device(ours, "virtual/input/input8", "0003", "0b12", &[]);
+        assert!(mixed_drivers(&root).is_empty());
+        let own = (Some(Link::Usb), Some(OWN_DRIVER.to_owned()));
+        assert_eq!(xbox_link(&root), own);
+        device(
+            ours,
+            "usb3/3-5:1.0/gip2/gip2.0/input/input9",
+            "0006",
+            "0b12",
+            &[("usb3/3-5:1.0", "xone-wired")],
+        );
+        let named = format!("{OWN_DRIVER} (USB)");
+        assert_eq!(mixed_drivers(&root), [&*named, &named, "xone (USB)"]);
+        assert_eq!(xbox_link(&root), (Some(Link::Usb), Some("xone".into())));
+        // xpad writes "X-Box"; so does Steam for its virtual controllers, which aren't one.
+        let xpad = "Microsoft X-Box One S pad";
+        let steam = "Microsoft X-Box 360 pad 0";
+        device(steam, "virtual/input/input10", "0003", "11ff", &[]);
+        device(
+            xpad,
+            "usb2/2-2:1.0/input/input11",
+            "0003",
+            "02ea",
+            &[("usb2/2-2:1.0", "xpad")],
+        );
+        let all = [&*named, &named, "xone (USB)", "xpad (USB)"];
+        assert_eq!(mixed_drivers(&root), all);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5642,7 +5721,7 @@ mod tests {
     #[test]
     fn button_light_follows_running_and_paused_and_is_restored_on_quit() {
         let root = leds("follow", "3");
-        let mut light = ButtonLight::open(&root).unwrap();
+        let mut light = ButtonLight::open(&root, &root).unwrap();
         assert_eq!(light.describe(), "Xbox button light: available (gip0)");
         assert_eq!(mode(&root, "gip0"), "3\n", "opening writes nothing");
         light.show(Light::Running).unwrap();
@@ -5679,7 +5758,7 @@ mod tests {
         std::fs::write(root.join("gip0/brightness"), "17\n").unwrap();
         let brightness =
             |root: &std::path::Path| std::fs::read_to_string(root.join("gip0/brightness")).unwrap();
-        let mut light = ButtonLight::open(&root).unwrap();
+        let mut light = ButtonLight::open(&root, &root).unwrap();
         light.show(Light::Agent(Pattern::FastBlink, 50)).unwrap();
         assert_eq!(
             (mode(&root, "gip0"), brightness(&root)),
@@ -5715,7 +5794,7 @@ mod tests {
     fn button_light_shows_agent_patterns_and_is_restored_on_quit() {
         use crate::status::Light as Pattern;
         let root = leds("agents", "3");
-        let mut light = ButtonLight::open(&root).unwrap();
+        let mut light = ButtonLight::open(&root, &root).unwrap();
         for (pattern, gip) in [
             (Pattern::FastBlink, "2"),
             (Pattern::SlowPulse, "8"),
@@ -5739,13 +5818,13 @@ mod tests {
     #[test]
     fn a_reopen_after_plugging_in_keeps_each_lights_original_mode() {
         let root = leds("reopen", "3");
-        let mut light = ButtonLight::open(&root).unwrap();
+        let mut light = ButtonLight::open(&root, &root).unwrap();
         light.show(Light::Paused).unwrap();
         // A second controller arrives; the first already shows VibeConsole's slow blink.
         std::fs::create_dir_all(root.join("gip1")).unwrap();
         std::fs::write(root.join("gip1/mode"), "1").unwrap();
         std::fs::write(root.join("gip1/brightness"), "20").unwrap();
-        let mut light = ButtonLight::reopen(Some(light), &root).unwrap();
+        let mut light = ButtonLight::reopen(Some(light), &root, &root).unwrap();
         assert_eq!(mode(&root, "gip0"), "4", "reopening writes nothing");
         light.show(Light::Running).unwrap();
         assert_eq!(
@@ -5760,14 +5839,76 @@ mod tests {
         // The last controller unplugged: nothing left to drive.
         std::fs::remove_dir_all(root.join("gip0")).unwrap();
         std::fs::remove_dir_all(root.join("gip1")).unwrap();
-        assert!(ButtonLight::reopen(None, &root).is_none());
+        assert!(ButtonLight::reopen(None, &root, &root).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 208: under VibeConsole's own driver (the service's controller here) the light is
+    /// asked for on its socket, beside a controller on xone; quit asks for the driver's own light.
+    #[test]
+    fn button_light_reaches_our_driver_and_is_restored_on_quit() {
+        use crate::status::Light as Pattern;
+        let root = leds("own", "3");
+        let path = root.join("vibeconsole-xbox/003-051/sock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Left behind by a driver killed by hand: no light.
+        drop(std::os::unix::net::UnixDatagram::bind(root.join("vibeconsole-xbox.sock")).unwrap());
+        let driver = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        driver.set_nonblocking(true).unwrap();
+        let asked = || {
+            let mut buffer = [0; 64];
+            let n = driver.recv(&mut buffer).ok()?;
+            Some(String::from_utf8(buffer[..n].to_vec()).unwrap())
+        };
+        let mut light = ButtonLight::open(&root, &root).unwrap();
+        assert_eq!(
+            light.describe(),
+            "Xbox button light: available (VibeConsole's own driver, gip0)"
+        );
+        assert_eq!(asked(), None, "opening asks for nothing");
+        for (state, request) in [
+            (Light::Running, "light 1 20"),
+            (Light::Paused, "light 4 20"),
+            (Light::Agent(Pattern::FastPulse, 50), "light 9 50"),
+            (Light::Agent(Pattern::Off, 5), "light 0 5"),
+        ] {
+            light.show(state).unwrap();
+            light.show(state).unwrap();
+            assert_eq!(asked().as_deref(), Some(request));
+            assert_eq!(asked(), None, "asked once");
+        }
+        assert_eq!(mode(&root, "gip0"), "0", "xone's light beside it");
+        // The driver is busy and its queue full: the light is kept, and asked for again.
+        // (Several senders: one alone reaches its own limit first.)
+        let mut senders = Vec::new();
+        while senders.last().is_none_or(|(_, sent)| *sent > 0) {
+            let sender = driver_at(&path).unwrap();
+            let sent = (0..).take_while(|_| sender.send(b"light 0 5").is_ok());
+            let sent = sent.count();
+            senders.push((sender, sent));
+        }
+        light.show(Light::Paused).unwrap();
+        while asked().is_some() {}
+        light.show(Light::Paused).unwrap();
+        assert_eq!(asked().as_deref(), Some("light 4 20"));
+        // A second controller on xone with no light rule doesn't take this one's light away.
+        std::fs::remove_file(root.join("gip0/mode")).unwrap();
+        let alone = ButtonLight::open(&root, &root).unwrap().describe();
+        assert!(alone.ends_with("(VibeConsole's own driver)"), "{alone}");
+        std::fs::remove_dir_all(root.join("gip0")).unwrap();
+        let mut light = ButtonLight::reopen(Some(light), &root, &root).unwrap();
+        assert_eq!(asked(), None, "a reopen restores nothing");
+        light.show(Light::Running).unwrap();
+        assert_eq!(asked().as_deref(), Some("light 1 20"));
+        drop(light);
+        assert_eq!(asked().as_deref(), Some("light 1 20"), "quit");
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_light_never_shown_is_not_rewritten_on_quit() {
         let root = leds("unshown", "1");
-        drop(ButtonLight::open(&root).unwrap());
+        drop(ButtonLight::open(&root, &root).unwrap());
         assert_eq!(mode(&root, "gip0"), "1\n");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5776,7 +5917,7 @@ mod tests {
     fn no_xone_light_or_no_write_permission_is_reported_unavailable() {
         let root = leds("none", "1");
         std::fs::remove_dir_all(root.join("gip0")).unwrap();
-        let error = ButtonLight::open(&root).err().unwrap();
+        let error = ButtonLight::open(&root, &root).err().unwrap();
         assert!(
             error.starts_with("Xbox button light: unavailable: "),
             "{error}"
@@ -5790,7 +5931,7 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
         if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
             // (Skipped when the tests run as root, which can write anything.)
-            let error = ButtonLight::open(&root).err().unwrap();
+            let error = ButtonLight::open(&root, &root).err().unwrap();
             assert!(
                 error.contains("not writable") && error.contains("gip0"),
                 "{error}"
@@ -5802,7 +5943,7 @@ mod tests {
     #[test]
     fn a_failed_write_names_its_stage() {
         let root = leds("gone", "1");
-        let mut light = ButtonLight::open(&root).unwrap();
+        let mut light = ButtonLight::open(&root, &root).unwrap();
         std::fs::remove_dir_all(root.join("gip0")).unwrap(); // unplugged
         let error = light.show(Light::Running).unwrap_err().to_string();
         assert!(error.starts_with("Xbox button light: "), "{error}");

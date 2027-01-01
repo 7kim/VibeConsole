@@ -465,6 +465,10 @@ trait Devices {
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         (None, None)
     }
+    /// v9 ticket 210: each Xbox controller's driver, when two differ.
+    fn mixed_drivers(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn learn_knob(&mut self) -> Result<Option<Learned>> {
         Err("knob learning unavailable".into())
     }
@@ -5503,12 +5507,13 @@ impl Terminal {
             self.notice = format!("{} · {status}", self.xbox_notice);
         }
     }
-    /// The light exists only while a controller on xone is plugged in; unavailable is
-    /// shown by `doctor` and Xbox tuning, not as a session error.
+    /// The light exists only while a controller on xone or our own driver is
+    /// plugged in; unavailable is shown by `doctor` and Xbox tuning, not as a session error.
     fn open_button_light(&mut self) {
         self.lights.button_light = crate::gamepad::ButtonLight::reopen(
             self.lights.button_light.take(),
-            std::path::Path::new(crate::gamepad::LEDS),
+            crate::gamepad::LEDS.as_ref(),
+            crate::gamepad::DRIVER_RUN.as_ref(),
         );
         if self.lights.button_light.is_some() {
             self.lights.button_light_failed = false; // ticket 228: it works again
@@ -9138,6 +9143,9 @@ impl Devices for Terminal {
     }
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         crate::gamepad::xbox_link(std::path::Path::new(vibeconsole_core::system::SYS))
+    }
+    fn mixed_drivers(&self) -> Vec<String> {
+        crate::gamepad::mixed_drivers(vibeconsole_core::system::SYS.as_ref())
     }
     fn meter_mode(&mut self, on: bool, device: Option<&str>) -> Result<()> {
         if on {
@@ -14140,15 +14148,17 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         // v7.9 tickets 70, 134: Bluetooth and the dongle (xone only) have nothing to switch.
         // v9 ticket 70: nor has VibeConsole's own driver.
         if let Some(text) = nothing_to_switch(link, now.as_deref()) {
+            let text = text + &crate::gamepad::mixed_text(&ui.mixed_drivers());
             choose(ui, &text, &strings(&["Back"]))?;
             return Ok(());
         }
         let Some(choice) = choose_at(
             ui,
             &format!(
-                "Xbox driver on {} (now: {}). xpad: no headset, no button light. xone: headset and light.",
+                "Xbox driver on {} (now: {}). xpad: no headset, no button light. xone: headset and light.{}",
                 link.unwrap_or(Link::Usb),
-                now.as_deref().unwrap_or("no controller connected")
+                now.as_deref().unwrap_or("no controller connected"),
+                crate::gamepad::mixed_text(&ui.mixed_drivers())
             ),
             &strings(&[
                 "xpad",
@@ -14265,8 +14275,7 @@ fn nothing_to_switch(link: Option<crate::gamepad::Link>, driver: Option<&str>) -
     if driver == Some(OWN_DRIVER) {
         return Some(format!(
             "Xbox driver on USB: {OWN_DRIVER} in use. Nothing to switch, and nothing to rebuild \
-             after a kernel update. It has no headset sound, and agent states can't change the \
-             Xbox button light. To go back to xpad or xone: sudo vibeconsole-xbox uninstall in a \
+             after a kernel update. It has no headset sound. To go back to xpad or xone: sudo vibeconsole-xbox uninstall in a \
              terminal, or Ctrl+C where you started it by hand."
         ));
     }
@@ -14409,7 +14418,7 @@ fn switch_command(
     }
     let (link, now) = ui.xbox_link();
     if let Some(text) = nothing_to_switch(link, now.as_deref()) {
-        return Ok(text);
+        return Ok(text + &crate::gamepad::mixed_text(&ui.mixed_drivers()));
     }
     if now.as_deref() == Some(driver) {
         return Ok(format!(
@@ -14425,12 +14434,13 @@ fn switch_command(
     } else {
         "you're asked for your password"
     };
-    let why = skipped.map(|why| format!("{why} ")).unwrap_or_default();
+    let why = skipped.map(|why| format!(" {why}")).unwrap_or_default();
     let question = format!(
         "Xbox driver on {} (now: {}). Switch the Xbox driver to {driver}? The controller \
-         disconnects; {asks}; the choice stays after a reboot. {why}[y/N] ",
+         disconnects; {asks}; the choice stays after a reboot.{why}{} [y/N] ",
         link.unwrap_or(Link::Usb),
-        now.as_deref().unwrap_or("no controller connected")
+        now.as_deref().unwrap_or("no controller connected"),
+        crate::gamepad::mixed_text(&ui.mixed_drivers())
     );
     let answer = ask(&question)?;
     if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
@@ -14470,6 +14480,9 @@ impl Devices for Cli {
     }
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         crate::gamepad::xbox_link(Path::new(vibeconsole_core::system::SYS))
+    }
+    fn mixed_drivers(&self) -> Vec<String> {
+        crate::gamepad::mixed_drivers(vibeconsole_core::system::SYS.as_ref())
     }
 }
 impl Host for Cli {
@@ -14782,7 +14795,7 @@ fn rumble_said(tuning: &mappings::Tuning, motors: bool, triggers: bool) -> Strin
 }
 /// [`tuning_rows`] with the driver and the light rule read from the system now.
 fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
-    tuning_rows(config, ui.xbox_link(), ui.light_rule())
+    tuning_rows(config, ui.xbox_link(), &ui.mixed_drivers(), ui.light_rule())
 }
 
 /// v7.9 ticket 19: an assignment of the Xbox button (any program, layer or app profile).

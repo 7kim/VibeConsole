@@ -20,6 +20,9 @@ impl Outside for Terminal {
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         Devices::xbox_link(self)
     }
+    fn mixed_drivers(&self) -> Vec<String> {
+        Devices::mixed_drivers(self)
+    }
     fn light_rule(&self) -> bool {
         Host::light_rule(self)
     }

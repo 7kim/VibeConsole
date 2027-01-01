@@ -975,6 +975,7 @@ pub fn xbox_button_assignments(config: &mappings::Config) -> usize {
 pub fn tuning_rows(
     config: &mappings::Config,
     link: (Option<crate::gamepad::Link>, Option<String>),
+    mixed: &[String],
     light_rule: bool,
 ) -> Vec<String> {
     let tuning = &config.tuning;
@@ -995,6 +996,8 @@ pub fn tuning_rows(
         ),
         // v7 ticket 129: what the system uses, not a saved copy.
         match link {
+            // v9 ticket 210: controllers on different drivers, each named.
+            _ if !mixed.is_empty() => format!("Xbox driver: {}", mixed.join(", ")),
             (Some(crate::gamepad::Link::Bluetooth), driver) => format!(
                 "Xbox driver: {} (Bluetooth)",
                 driver.as_deref().unwrap_or("unknown")

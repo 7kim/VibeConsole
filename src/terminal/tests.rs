@@ -434,6 +434,10 @@ impl Devices for Script {
     fn next_hit(&mut self) -> Result<Option<u8>> {
         Ok(self.hits.pop_front())
     }
+    fn mixed_drivers(&self) -> Vec<String> {
+        let sys = self.sys.as_deref();
+        sys.map(crate::gamepad::mixed_drivers).unwrap_or_default()
+    }
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         match &self.sys {
             Some(sys) => crate::gamepad::xbox_link(sys),
@@ -14541,6 +14545,38 @@ fn xbox_driver_page_shows_the_link_and_reads_the_driver_back() {
     ));
     assert!(ui.ran.is_empty(), "nothing runs: {:?}", ui.ran);
 
+    // v9 ticket 210: a second controller on xpad: both are named, and xpad and xone are offered.
+    let mixed = sys("mixed", "usb2/2-1:1.0", "0003", "xpad");
+    let input = mixed.join("devices/virtual/input/input56");
+    std::fs::create_dir_all(input.join("id")).unwrap();
+    std::fs::write(input.join("name"), "Microsoft Xbox Controller\n").unwrap();
+    std::fs::write(input.join("id/bustype"), "0003\n").unwrap();
+    std::os::unix::fs::symlink(&input, mixed.join("class/input/input56")).unwrap();
+    let held = mixed.join("bus/usb/drivers/usbfs/3-4:1.0");
+    std::fs::create_dir_all(&held).unwrap();
+    for (file, text) in [("Class", "ff"), ("SubClass", "47"), ("Protocol", "d0")] {
+        std::fs::write(held.join(format!("bInterface{file}")), text).unwrap();
+    }
+    let mut ui = Script {
+        keys: tuning(&[Escape]).into(),
+        sys: Some(mixed),
+        ..Default::default()
+    };
+    settings_menu(&mut ui, &path).unwrap();
+    let shown = |text: &str| ui.screens.iter().any(|s| s.contains(text));
+    assert!(
+        shown("Xbox driver: xpad (USB), VibeConsole's own driver (USB)"),
+        "{:?}",
+        ui.screens
+    );
+    let page = (ui.screens.iter()).find(|s| s.starts_with("Xbox driver on USB (now: xpad)"));
+    let page = page.expect("the driver page");
+    assert!(page.contains("\nController 1: xpad (USB)"), "{page}");
+    assert!(
+        page.contains("\nController 2: VibeConsole's own driver (USB)"),
+        "{page}"
+    );
+
     // USB: xpad in use, xpad and xone offered.
     let usb = sys("usb", "usb2/2-1:1.0", "0003", "xpad");
     let mut ui = Script {
@@ -19553,7 +19589,8 @@ fn xbox_light_blinks_at_the_status_tempo_capped_and_is_restored() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light =
+        Some(crate::gamepad::ButtonLight::open(&dir.join("leds"), &dir).unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.xbox[0].0 = Light::TempoFast; // needs a decision
     patterns.xbox[2].0 = Light::TempoSlow; // thinking
@@ -19612,7 +19649,8 @@ fn status_lights_run_on_every_connected_device() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light =
+        Some(crate::gamepad::ButtonLight::open(&dir.join("leds"), &dir).unwrap());
     let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let led = |name: &'static str, works: std::sync::Arc<std::sync::atomic::AtomicBool>| {
         let seen = writes.clone();
@@ -29116,7 +29154,8 @@ fn failed_xbox_and_m_lights_show_in_system() {
     std::fs::create_dir_all(&gip).unwrap();
     std::fs::write(gip.join("mode"), "3\n").unwrap();
     std::fs::write(gip.join("brightness"), "20\n").unwrap();
-    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light =
+        Some(crate::gamepad::ButtonLight::open(&dir.join("leds"), &dir).unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.on[1] = true;
     patterns.keyboard_on = true;
@@ -30059,7 +30098,8 @@ fn xbox_light_shows_agent_patterns_under_its_switches() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light =
+        Some(crate::gamepad::ButtonLight::open(&dir.join("leds"), &dir).unwrap());
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.modes.fire();
     ui.lights.devices = Some(crate::status::DevicePatterns::default());

@@ -637,11 +637,18 @@ pub fn light_check(
 /// v7.8 ticket 63: the Xbox button light's probe; with no Xbox controller connected there is
 /// no light to report (an error controller list still probes, so a light problem shows).
 /// `sys` is `/sys`: its `class/leds`, and the controller's link when there is no light.
-pub fn xbox_light_found(connected: bool, sys: &Path) -> std::result::Result<String, String> {
+pub fn xbox_light_found(
+    connected: bool,
+    sys: &Path,
+    run: &Path,
+) -> std::result::Result<String, String> {
     if !connected {
         return Ok("Xbox button light: no Xbox controller connected".into());
     }
-    crate::gamepad::ButtonLight::open(&sys.join(crate::gamepad::LIGHTS))
+    crate::gamepad::ButtonLight::open(
+        &sys.join(crate::gamepad::LIGHTS),
+        run,
+    )
         .map(|light| light.describe())
         .map_err(|error| {
             // v7.9 ticket 69: on Bluetooth the reason is the link, not xpad.
@@ -666,7 +673,8 @@ fn lights_found(
     let mut found: Vec<std::result::Result<String, String>> = Vec::new();
     found.push(xbox_light_found(
         xbox,
-        Path::new(vibeconsole_core::system::SYS),
+        vibeconsole_core::system::SYS.as_ref(),
+        crate::gamepad::DRIVER_RUN.as_ref(),
     ));
     // v7 ticket 113: the keyboard's lock-key LED (opened only, nothing sent) and RGB.
     found.push(match crate::keyboard::LockLights::open() {
@@ -3501,7 +3509,7 @@ mod tests {
         let (line, problem) = light_check(
             "Xbox button light",
             Some(true),
-            xbox_light_found(false, &leds),
+            xbox_light_found(false, &leds, &leds),
         );
         assert_eq!(
             line,
@@ -3511,7 +3519,7 @@ mod tests {
         let (_, problem) = light_check(
             "Xbox button light",
             Some(true),
-            xbox_light_found(true, &leds),
+            xbox_light_found(true, &leds, &leds),
         );
         let problem = problem.expect("a connected controller with no light is a problem");
         let shown = format!("Problem · {}: {}", problem.stage, problem.message);
@@ -3549,14 +3557,14 @@ mod tests {
             root
         };
         let bluetooth = sys("bt", "0005", "hci0/0005:045E:0B13.0001", "xpadneo");
-        let error = xbox_light_found(true, &bluetooth).unwrap_err();
+        let error = xbox_light_found(true, &bluetooth, &bluetooth).unwrap_err();
         assert_eq!(
             error,
             "Xbox button light: unavailable: the controller is on Bluetooth with xpadneo; its \
              Xbox button light works only with xone over USB (cable or xone dongle)"
         );
         let usb = sys("usb", "0003", "usb2/2-1:1.0", "xpad");
-        let error = xbox_light_found(true, &usb).unwrap_err();
+        let error = xbox_light_found(true, &usb, &usb).unwrap_err();
         assert!(
             error.contains("xpad has none") && error.contains("switch to xone"),
             "{error}"

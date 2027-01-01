@@ -425,6 +425,14 @@ fn drive(
         let buffer = reader.allocate(64);
         reader.submit(buffer);
     }
+    // v9 ticket 68: only while this driver holds a controller. Without it the rest still works.
+    let group = std::env::var("SUDO_GID").ok().and_then(|g| g.parse().ok());
+    let runtime = std::env::var_os("RUNTIME_DIRECTORY").map(Into::into);
+    let (socket, group, mode) = triggers::place(runtime, group);
+    let requests = triggers::Requests::listen(&socket, group, mode)
+        .inspect_err(|e| eprintln!("trigger motors: {}: {e}", socket.display()))
+        .ok();
+    // After the socket: VibeConsole looks for it once it sees the controller.
     let mut pad = virtual_pad(vendor, product, version)?;
     // §3.1.5.5.5: Start ends the Hellos; §3.1.5.5.7: the host sets the light after Start.
     let seq = controller.seq.next();
@@ -433,15 +441,8 @@ fn drive(
         .map_err(|e| format!("start: {e}"))?;
     let seq = controller.seq.next();
     controller
-        .send(&gip::guide_led(seq, gip::LedPattern::On, 20))
+        .send(&gip::guide_led(seq, triggers::LIGHT))
         .map_err(|e| format!("light: {e}"))?;
-    // v9 ticket 68: only while this driver holds a controller. Without it the rest still works.
-    let group = std::env::var("SUDO_GID").ok().and_then(|g| g.parse().ok());
-    let runtime = std::env::var_os("RUNTIME_DIRECTORY").map(Into::into);
-    let (socket, group, mode) = triggers::place(runtime, group);
-    let requests = triggers::Requests::listen(&socket, group, mode)
-        .inspect_err(|e| eprintln!("trigger motors: {}: {e}", socket.display()))
-        .ok();
     println!("started; virtual controller ready (Ctrl+C to stop)");
     let result = serve(
         &mut controller,
@@ -542,7 +543,13 @@ fn serve(
             buffer.clear();
             reader.submit(buffer);
         }
-        let pulse = requests.and_then(triggers::Requests::newest);
+        let (pulse, light) = requests.map_or((None, None), triggers::Requests::newest);
+        if let Some(light) = light {
+            let seq = controller.seq.next();
+            controller
+                .send(&gip::guide_led(seq, light))
+                .map_err(|e| format!("light: {e}"))?;
+        }
         if let Some(pulse) = pulse {
             motors.pulse(pulse, Instant::now());
         }
