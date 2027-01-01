@@ -688,3 +688,95 @@ fn a_change_that_uses_a_prompt_sent_meanwhile_is_refused() {
     let saved = pressed_in("refused", &config(), &[], &[Enter], menu);
     assert!(saved.mappings.is_empty());
 }
+
+/// A setup whose pad 37 prompt was just sent for real: used up and in Done. `before` saves
+/// come first.
+fn used_once(name: &str, before: impl FnOnce(&Path)) -> (PathBuf, PathBuf) {
+    let (dir, path) = folder(name, &config());
+    before(&path);
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    ui.lookup_home = Some(dir.clone());
+    ui.use_up(&[("once", &Target::Agent("claude".into()))])
+        .unwrap();
+    (dir, path)
+}
+fn still_used(dir: &Path, path: &Path) {
+    let saved = mappings::load_config(path).unwrap();
+    assert!(saved.single_use.is_empty() && !sends_once(&saved));
+    assert!(!dir.join("prompts/once").exists() && dir.join("prompts/done/once").exists());
+    assert_eq!(saved.warnings(&dir.join("prompts")), [""; 0]);
+}
+fn history(path: &Path, keys: &[Key]) -> String {
+    let mut ui = Script {
+        keys: keys.iter().copied().collect(),
+        ..Default::default()
+    };
+    history_menu(&mut ui, path).unwrap().unwrap()
+}
+fn add_pad(path: &Path) {
+    let mut config = mappings::load_config(path).unwrap();
+    let other = Mapping::new(pad(38), "F1", "hold").unwrap();
+    config.mappings.push(other);
+    mappings::save_config(path, &config).unwrap();
+}
+
+/// Bug hunt of 1 Jan: putting back the send's own save leaves the prompt used up, and says so.
+#[test]
+fn undo_and_history_after_a_send_leave_the_prompt_in_done() {
+    let (dir, path) = used_once("back", |_| {});
+    let undone = undo_last(&mut Script::default(), &path).unwrap().unwrap();
+    assert!(
+        undone.starts_with("Nothing changed") && undone.contains("Done: once"),
+        "{undone}"
+    );
+    still_used(&dir, &path);
+    let put = history(&path, &[Enter]);
+    assert!(put.starts_with("Nothing changed"), "{put}");
+    still_used(&dir, &path);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An older save is still put back, without the sent prompt; Undo redoes it. An ordinary Undo
+/// says nothing of Done.
+#[test]
+fn history_past_a_send_puts_back_the_rest() {
+    let (dir, path) = used_once("past", add_pad);
+    let count = || mappings::load_config(&path).unwrap().mappings.len();
+    let put = history(&path, &[Down, Enter]);
+    assert!(
+        put.starts_with("Put back") && put.contains("Done: once"),
+        "{put}"
+    );
+    assert_eq!(count(), 0);
+    still_used(&dir, &path);
+    let redone = undo_last(&mut Script::default(), &path).unwrap().unwrap();
+    assert!(
+        redone.starts_with("Undone") && !redone.contains("Done:"),
+        "{redone}"
+    );
+    assert_eq!(count(), 1);
+    still_used(&dir, &path);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The prompt was renamed before it was sent: History past the rename has no file to rename.
+#[test]
+fn history_past_a_rename_and_a_send_leaves_the_prompt_in_done() {
+    let (dir, path) = used_once("renamed", |path| {
+        let dir = path.parent().unwrap().join("prompts");
+        let mut old = mappings::load_config(path).unwrap();
+        old.rename_prompt("once", "old");
+        std::fs::rename(dir.join("once"), dir.join("old")).unwrap();
+        mappings::save_config(path, &old).unwrap();
+        let mut new = old.clone();
+        new.rename_prompt("old", "once");
+        let mut renames = vibeconsole_core::config::Renames::default();
+        renames.prompts.push(("old".into(), "once".into()));
+        vibeconsole_core::config::save_renaming(path, &new, &renames).unwrap();
+    });
+    let put = history(&path, &[Down, Enter]);
+    assert!(put.contains("Done: old"), "{put}");
+    still_used(&dir, &path);
+    assert!(!dir.join("prompts/old").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
