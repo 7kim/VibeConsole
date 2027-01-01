@@ -89,15 +89,20 @@ fn own_driver_holds_one(sys: &std::path::Path) -> bool {
             && is("bInterfaceProtocol", "d0")
     })
 }
-/// USB drivers in /sys that have a device bound now.
-pub fn bound_drivers() -> Vec<&'static str> {
+/// USB drivers in `sys` that have a controller now. VibeConsole's own driver takes only a
+/// controller's first interface (`:1.0`), and xone stays on its audio one: that isn't xone's.
+pub fn bound_drivers(sys: &std::path::Path) -> Vec<&'static str> {
+    let drivers = sys.join("bus/usb/drivers");
     ["xpad", "xone-wired", "xone-dongle", "xone-gip"]
         .into_iter()
         .filter(|driver| {
-            std::fs::read_dir(format!("/sys/bus/usb/drivers/{driver}")).is_ok_and(|entries| {
-                entries
-                    .flatten()
-                    .any(|e| e.file_name().to_string_lossy().contains(':'))
+            std::fs::read_dir(drivers.join(driver)).is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.split_once(':').is_some_and(|(device, _)| {
+                        !drivers.join(format!("usbfs/{device}:1.0")).exists()
+                    })
+                })
             })
         })
         .collect()
@@ -107,7 +112,12 @@ pub fn bound_drivers() -> Vec<&'static str> {
 pub fn headset() -> String {
     let cards = sound_cards();
     let bluetooth = bluetooth_xbox(std::path::Path::new("/sys/class/input"));
-    headset_status(&bound_drivers(), &cards, bluetooth)
+    let sys = std::path::Path::new(crate::system::SYS);
+    let mut bound = bound_drivers(sys);
+    if own_driver_holds_one(sys) {
+        bound.push(OWN_DRIVER);
+    }
+    headset_status(&bound, &cards, bluetooth)
 }
 /// v7 ticket 107: an input device in `dir` (/sys/class/input) named Xbox on bus 0005
 /// (Bluetooth, linux/input.h `BUS_BLUETOOTH`).

@@ -9213,7 +9213,7 @@ impl Devices for Terminal {
             .map(|(_, velocity)| (velocity, self.hard_level))
     }
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
-        let bound = crate::gamepad::bound_drivers();
+        let bound = crate::gamepad::bound_drivers(vibeconsole_core::system::SYS.as_ref());
         let cards = crate::gamepad::sound_cards();
         (crate::gamepad::driver_in_use(&bound), cards)
     }

@@ -1590,6 +1590,10 @@ pub fn headset_status(bound: &[&str], cards: &str, bluetooth: bool) -> String {
     let xpad = bound.contains(&"xpad");
     let audio = headset_card(cards);
     match (xone, xpad, audio) {
+        (false, false, _) if bound.contains(&OWN_DRIVER) => "Xbox headset audio: unavailable: \
+             VibeConsole's own driver has no headset sound yet; for it, go back to xone: \
+             sudo vibeconsole-xbox uninstall in a terminal"
+            .into(),
         (false, false, _) if bluetooth => "Xbox headset audio: unavailable: the controller is on \
              Bluetooth, and its firmware carries no headset audio over Bluetooth; connect it by \
              USB cable with the xone driver"
@@ -4578,6 +4582,20 @@ mod tests {
                 .contains("available")
         );
         assert!(headset_status(&["xpad"], xbox_card, false).contains("needs the xone driver"));
+        // v9 ticket 70: our own driver holds the controller, and xone only its audio interface.
+        let root = std::env::temp_dir().join(format!("vibeconsole-bound-{}", std::process::id()));
+        let drivers = root.join("bus/usb/drivers");
+        std::fs::create_dir_all(drivers.join("xone-wired/3-4.1:1.1")).unwrap();
+        assert_eq!(bound_drivers(&root), ["xone-wired"]);
+        std::fs::create_dir_all(drivers.join("usbfs/3-4.1:1.0")).unwrap();
+        assert!(bound_drivers(&root).is_empty());
+        std::fs::create_dir_all(drivers.join("xone-wired/3-5:1.0")).unwrap();
+        assert_eq!(bound_drivers(&root), ["xone-wired"], "a second controller");
+        std::fs::remove_dir_all(root).unwrap();
+        let own = headset_status(&[OWN_DRIVER], cards, false);
+        assert!(own.contains("own driver has no headset sound yet"), "{own}");
+        let both = headset_status(&["xone-wired", OWN_DRIVER], xbox_card, false);
+        assert!(both.contains(": available"), "{both}");
         // v7 ticket 107: on Bluetooth only, never available, and the reason says why.
         let bluetooth = headset_status(&[], cards, true);
         assert!(
