@@ -20,6 +20,15 @@ pub(super) fn held_row(on: bool) -> String {
     format!("Show held keys on the lights: {on}")
 }
 
+/// Tests never start the real logirgb (they put a fake one in `lights.mouse`) or look at the
+/// keyboards connected here.
+#[cfg(test)]
+pub(super) fn for_tests() -> Lights {
+    let mut lights = Lights::new(|| Box::new(|_: &[&str]| Err("logirgb: not run in tests".into())));
+    lights.razer = PathBuf::new();
+    lights
+}
+
 impl Terminal {
     /// Every light but the Akai's, as of now.
     pub(super) fn show_lights(&mut self) {

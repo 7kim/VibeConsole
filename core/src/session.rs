@@ -13,3 +13,4 @@ pub mod pages;
 pub mod pause;
 pub mod problems;
 pub mod run_mode;
+pub mod settle;

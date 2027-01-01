@@ -2253,9 +2253,8 @@ impl Terminal {
                 ask_processes: true,
                 ..Agents::default()
             },
-            // Tests never start the real logirgb; they put a fake one in `lights.mouse`.
             #[cfg(test)]
-            lights: Lights::new(|| Box::new(|_: &[&str]| Err("logirgb: not run in tests".into()))),
+            lights: show_lights::for_tests(),
             #[cfg(not(test))]
             lights: Lights::new(crate::keyboard::logirgb_runner),
             pages: Pages::default(),
@@ -15504,7 +15503,7 @@ fn rgb_rows(d: &crate::status::DevicePatterns, names: &[&str; 4]) -> Vec<(String
     rows.push((show_lights::held_row(d.held_keys), RgbRow::HeldKeys));
     rows.push((
         format!(
-            "Keep effects in step (breath and spectrum pulse together on every RGB light): {}",
+            "Keep effects in step (breath and spectrum pulse together; a Razer keyboard runs its own): {}",
             on(d.rgb_in_step)
         ),
         RgbRow::InStep,

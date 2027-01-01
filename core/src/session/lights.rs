@@ -93,6 +93,16 @@ pub struct Lights {
     /// v7 ticket 128: Razer keyboards' RGB backlight, opened when an effect is first due.
     pub rgb: Option<crate::keyboard::RgbKeyboards>,
     pub rgb_failed: bool,
+    /// v9 ticket 207: OpenRazer's folder for keyboards (tests give their own), and whether the
+    /// keyboards there have settled.
+    pub razer: std::path::PathBuf,
+    settle: super::settle::Settle,
+    /// A keyboard came or went: its lights open again once settled.
+    reopen: bool,
+    /// Each Razer keyboard's own brightness and M light, as first read in this run: one that
+    /// dropped may come back still showing VibeConsole's.
+    own_levels: BTreeMap<String, u8>,
+    own_macros: BTreeMap<String, bool>,
     /// v7.7 ticket 189: the Razer speakers and mousepad, in `status::ACCESSORIES` order.
     pub accessories: [Option<crate::keyboard::RgbKeyboards>; 2],
     pub accessories_failed: [bool; 2],
@@ -132,6 +142,11 @@ impl Lights {
             lock_choice: [false; 4],
             rgb: None,
             rgb_failed: false,
+            razer: crate::keyboard::RAZER.into(),
+            settle: Default::default(),
+            reopen: false,
+            own_levels: BTreeMap::new(),
+            own_macros: BTreeMap::new(),
             accessories: [None, None],
             accessories_failed: [false; 2],
             speakers_unavailable: None,
@@ -335,10 +350,31 @@ impl Lights {
             *notice = error.to_string();
         }
     }
+    /// v9 ticket 207: whether the keyboards' lights may be used: not until a Razer keyboard has
+    /// settled after it connected or dropped. Nothing is written until then, not even to put
+    /// its lights back; then they open again.
+    fn keyboard_settled(&mut self, now: Instant, notice: &mut String) -> bool {
+        if self.settle.look(&self.razer, now) {
+            self.reopen = true;
+            let on = (self.devices.as_ref()).is_some_and(|d| d.keyboard_on || d.rgb_devices[0].on);
+            if let Some(said) = self.settle.notice().filter(|_| on) {
+                *notice = said;
+            }
+        }
+        let ready = self.settle.ready(now);
+        if ready && std::mem::take(&mut self.reopen) {
+            (self.rgb, self.lock_lights) = (None, None);
+            (self.rgb_failed, self.lock_failed) = (false, false);
+        }
+        ready
+    }
     /// v7 ticket 113: the keyboard LED shows the most urgent busy agent state's pattern while
     /// output runs and the keyboard switch is on; otherwise (paused, nothing busy, switched
     /// off) it shows what it showed before. A failure gives the LED up and says why.
     pub fn show_lock(&mut self, scene: &Scene, notice: &mut String) {
+        if !self.keyboard_settled(scene.now, notice) && scene.running {
+            return;
+        }
         let states = self.device_states(2, scene.agents); // v7.8 ticket 28
         let pattern = self
             .devices
@@ -369,9 +405,9 @@ impl Lights {
             self.lock_choice = chosen;
         }
         if self.lock_lights.is_none() && !self.lock_failed {
-            let razer = std::path::Path::new(crate::keyboard::RAZER);
-            match crate::keyboard::LockLights::open_with(chosen, razer) {
-                Ok(lights) => {
+            match crate::keyboard::LockLights::open_with(chosen, &self.razer) {
+                Ok(mut lights) => {
+                    lights.keep_own(&mut self.own_macros);
                     if !lights.missing.is_empty() {
                         *notice = lights.missing.join("; ");
                     }
@@ -406,6 +442,8 @@ impl Lights {
     /// effects in step on, breath and spectrum are written as static frames from one clock to
     /// every Razer device, counted from when the state began; a device whose frame takes
     /// longer than a frame's time is named, never assumed in step.
+    /// v9 ticket 207: not the keyboard: it runs its own effect, sent once. About 20 frames a
+    /// second made a BlackWidow answer wrongly and drop off USB.
     pub fn show_rgb_at(&mut self, now: Instant, scene: &Scene, notice: &mut String) -> bool {
         use crate::keyboard::RgbKeyboards;
         let states = self.sources(scene.agents);
@@ -447,6 +485,7 @@ impl Lights {
             in_step && effect.is_some_and(|e| crate::status::rgb_frame(e, 0, period).is_some())
         };
         let held = self.held_keys(scene.now);
+        let settled = self.keyboard_settled(scene.now, notice);
         // v7.7 ticket 199: each device shows its own set, else the shared one.
         let keyboard = lights.as_ref().filter(|p| p.rgb_devices[0].on);
         // v7.8 ticket 28: each RGB device its own agent's states (FOLLOWERS 3–6).
@@ -457,25 +496,30 @@ impl Lights {
             .map(|d| self.colour_for(d, scene.agents))
             .collect::<Vec<_>>();
         let states = &followed[0];
-        let frame = keyboard.is_some_and(|p| framed(crate::status::rgb_for(states, &p.rgb_set(0))));
-        let (open, began) = (self.rgb.is_some(), Instant::now());
-        drive_rgb(
-            (&mut self.rgb, &mut self.rgb_failed, notice),
-            keyboard.is_some(),
-            // v7.7 ticket 188: idle while running is wanted too, for the resting effect.
-            keyboard.filter(|_| running).map(|p| {
-                let set = p.rgb_set(0);
-                // v7.7 ticket 209: the most urgent state's own brightness.
-                let level = crate::status::busy_index(states).map_or(0, |i| p.rgb_brightness[i]);
-                let effect = in_colour(crate::status::rgb_for(states, &set), colours[0]);
-                (step(effect), level, set.rest)
-            }),
-            keyboard.map(|p| p.rgb_set(0).rest),
-            held_beside(states, keyboard.map(|p| p.rgb_set(0)), &held),
-            |rest| RgbKeyboards::open(std::path::Path::new(crate::keyboard::RAZER), rest),
-            "RGB keyboard",
-        );
-        slow_frame(notice, open && frame && running, began, "RGB keyboard");
+        let (razer, own) = (self.razer.as_path(), &mut self.own_levels);
+        if settled || !running {
+            drive_rgb(
+                (&mut self.rgb, &mut self.rgb_failed, notice),
+                keyboard.is_some(),
+                // v7.7 ticket 188: idle while running is wanted too, for the resting effect.
+                keyboard.filter(|_| running).map(|p| {
+                    let set = p.rgb_set(0);
+                    // v7.7 ticket 209: the most urgent state's own brightness.
+                    let level =
+                        crate::status::busy_index(states).map_or(0, |i| p.rgb_brightness[i]);
+                    let effect = in_colour(crate::status::rgb_for(states, &set), colours[0]);
+                    (effect, level, set.rest)
+                }),
+                keyboard.map(|p| p.rgb_set(0).rest),
+                held_beside(states, keyboard.map(|p| p.rgb_set(0)), &held),
+                |rest| {
+                    let mut rgb = RgbKeyboards::open(razer, rest)?;
+                    rgb.keep_own(own);
+                    Ok(rgb)
+                },
+                "RGB keyboard",
+            );
+        }
         let speaker_failed = self.accessories_failed[0];
         for (i, (_, label, model)) in crate::status::ACCESSORIES.iter().enumerate() {
             let accessory = lights

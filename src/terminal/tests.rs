@@ -29676,7 +29676,7 @@ fn a_changed_resting_effect_shows_at_once_while_paused() {
 }
 
 #[test]
-fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
+fn rgb_in_step_writes_one_frame_to_every_accessory_and_stops_on_pause() {
     use crate::status::{Rgb, Timing};
     use std::sync::{Arc, Mutex};
     let dir = std::env::temp_dir().join(format!("vibeconsole-rgb-step-{}", std::process::id()));
@@ -29698,8 +29698,9 @@ fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
     let nommo = device(dir.join("acc/0003:1532:0517.000A"), "Razer Nommo Chroma");
     let firefly = device(dir.join("acc/0003:1532:0C04.0001"), "Razer Firefly V2");
     let all = [&kbd, &nommo, &firefly];
-    let frames = || all.map(|d| std::fs::read(d.join("matrix_effect_static")).unwrap());
-    let three = |c: [u8; 3]| [c.to_vec(), c.to_vec(), c.to_vec()];
+    let stepped = [&nommo, &firefly];
+    let frames = || stepped.map(|d| std::fs::read(d.join("matrix_effect_static")).unwrap());
+    let both = |c: [u8; 3]| [c.to_vec(), c.to_vec()];
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let run = fake_logirgb(&calls, Duration::ZERO);
     let path = dir.join("mappings.tsv");
@@ -29733,15 +29734,15 @@ fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
     ui.show_rgb_at(at(0));
-    assert_eq!(
-        frames(),
-        three([0, 0, 0]),
-        "the cycle starts dark, together"
-    );
-    for d in all {
+    assert_eq!(frames(), both([0, 0, 0]), "the cycle starts dark, together");
+    for d in stepped {
         let breath = std::fs::read(d.join("matrix_effect_breath")).unwrap();
         assert!(breath.is_empty(), "no firmware breath: {d:?}");
     }
+    // v9 ticket 207: the keyboard runs its own.
+    let own = |f: &str| std::fs::read(kbd.join(f)).unwrap();
+    assert_eq!(own("matrix_effect_breath"), [0, 0, 255]);
+    assert!(own("matrix_effect_static").is_empty());
     // v7.7 ticket 239: the cycle counts from when the mouse's set returned.
     until(|| ui.lights.mouse.as_ref().unwrap().shown_since().is_some());
     let mouse = ui.lights.mouse.as_ref().unwrap().shown_since().unwrap();
@@ -29751,13 +29752,13 @@ fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
     assert_eq!(quarter, Rgb::Static([0, 0, 127]));
     assert_eq!(
         frames(),
-        three([0, 0, 127]),
+        both([0, 0, 127]),
         "the same frame at the same tick"
     );
     ui.show_rgb_at(at(1000));
-    assert_eq!(frames(), three([0, 0, 255]), "the peak at half the period");
+    assert_eq!(frames(), both([0, 0, 255]), "the peak at half the period");
     ui.show_rgb_at(at(2500));
-    assert_eq!(frames(), three([0, 0, 127]), "period=2000: it repeats");
+    assert_eq!(frames(), both([0, 0, 127]), "period=2000: it repeats");
     until(|| {
         (calls.lock().unwrap().iter()).any(|c| {
             c == "logirgb set -d g502 -z 1 breathe --color #0000ff --period 2000 --preview"
@@ -29790,19 +29791,26 @@ fn the_in_step_cycle_starts_when_the_mouse_confirms() {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let kbd = dir.join("razerkbd/0003:1532:021A.0001");
-        std::fs::create_dir_all(&kbd).unwrap();
-        std::fs::write(kbd.join("matrix_brightness"), "200\n").unwrap();
+        let pad = dir.join("acc/0003:1532:0C04.0001");
+        std::fs::create_dir_all(&pad).unwrap();
+        std::fs::write(pad.join("matrix_brightness"), "200\n").unwrap();
+        std::fs::write(pad.join("device_type"), "Razer Firefly V2\n").unwrap();
         for f in ["none", "spectrum", "wave", "static", "breath", "reactive"] {
-            std::fs::write(kbd.join(format!("matrix_effect_{f}")), "").unwrap();
+            std::fs::write(pad.join(format!("matrix_effect_{f}")), "").unwrap();
         }
-        let frame = || std::fs::read(kbd.join("matrix_effect_static")).unwrap();
+        let frame = || std::fs::read(pad.join("matrix_effect_static")).unwrap();
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let mut ui = Terminal::open_mode(&path, true).unwrap();
-        ui.lights.rgb = Some(
-            crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap(),
+        ui.lights.accessories[1] = Some(
+            crate::keyboard::RgbKeyboards::open_accessory(
+                &dir.join("acc"),
+                Rgb::SPECTRUM,
+                "Mousepad RGB",
+                "Firefly",
+            )
+            .unwrap(),
         );
         let fake = fake_logirgb(&calls, Duration::from_millis(delay));
         ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(fake));
@@ -29811,7 +29819,7 @@ fn the_in_step_cycle_starts_when_the_mouse_confirms() {
             ..crate::status::DevicePatterns::default()
         };
         for (j, device) in patterns.rgb_devices.iter_mut().enumerate() {
-            device.on = j == 0 || j == 3;
+            device.on = j == 2 || j == 3;
             device.own = None;
         }
         let period = Timing {
@@ -29860,11 +29868,12 @@ fn the_in_step_period_setting_reaches_frames_and_the_mouse() {
     use std::sync::{Arc, Mutex};
     let dir = std::env::temp_dir().join(format!("vibeconsole-step-period-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let kbd = dir.join("razerkbd/0003:1532:021A.0001");
-    std::fs::create_dir_all(&kbd).unwrap();
-    std::fs::write(kbd.join("matrix_brightness"), "200\n").unwrap();
+    let pad = dir.join("acc/0003:1532:0C04.0001");
+    std::fs::create_dir_all(&pad).unwrap();
+    std::fs::write(pad.join("matrix_brightness"), "200\n").unwrap();
+    std::fs::write(pad.join("device_type"), "Razer Firefly V2\n").unwrap();
     for f in ["none", "spectrum", "wave", "static", "breath", "reactive"] {
-        std::fs::write(kbd.join(format!("matrix_effect_{f}")), "").unwrap();
+        std::fs::write(pad.join(format!("matrix_effect_{f}")), "").unwrap();
     }
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
@@ -29894,15 +29903,22 @@ fn the_in_step_period_setting_reaches_frames_and_the_mouse() {
 
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.lights.rgb =
-        Some(crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
+    ui.lights.accessories[1] = Some(
+        crate::keyboard::RgbKeyboards::open_accessory(
+            &dir.join("acc"),
+            Rgb::SPECTRUM,
+            "Mousepad RGB",
+            "Firefly",
+        )
+        .unwrap(),
+    );
     ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(fake_logirgb(
         &calls,
         Duration::ZERO,
     )));
     patterns.keyboard_on = false; // no real lock-key LED in a test
     for (j, device) in patterns.rgb_devices.iter_mut().enumerate() {
-        device.on = j == 0 || j == 3;
+        device.on = j == 2 || j == 3;
         device.own = None;
     }
     patterns.rgb_shared.states[2] = Rgb::Breath([0, 0, 255], Default::default());
@@ -29914,7 +29930,7 @@ fn the_in_step_period_setting_reaches_frames_and_the_mouse() {
     ui.show_rgb_at(start);
     ui.show_rgb_at(start + Duration::from_millis(3000));
     assert_eq!(
-        std::fs::read(kbd.join("matrix_effect_static")).unwrap(),
+        std::fs::read(pad.join("matrix_effect_static")).unwrap(),
         [0, 0, 255],
         "the peak at half of 6000"
     );
@@ -38042,6 +38058,7 @@ mod dictation;
 mod held_keys;
 mod herdr;
 mod insights;
+mod keyboard_drops;
 mod open_menus;
 mod orca_bots;
 mod orca_folders;

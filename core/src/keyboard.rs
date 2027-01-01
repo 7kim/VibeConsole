@@ -678,6 +678,12 @@ impl LockLights {
             missing: Vec::new(),
         }
     }
+    /// v9 ticket 207: an M light goes back to what it showed when first seen, kept in `own`.
+    pub fn keep_own(&mut self, own: &mut std::collections::BTreeMap<String, bool>) {
+        for led in (self.leds.iter_mut()).filter(|l| l.name.ends_with(": M light")) {
+            led.was = *own.entry(led.name.clone()).or_insert(led.was);
+        }
+    }
     pub fn names(&self) -> Vec<&str> {
         self.leds.iter().map(|l| l.name.as_str()).collect()
     }
@@ -912,6 +918,15 @@ impl RgbKeyboards {
             rest,
             unavailable: None,
         })
+    }
+    /// v9 ticket 207: each keyboard's own brightness is the one first seen, kept in `own`.
+    /// ponytail: by model name; two of one model share it.
+    pub fn keep_own(&mut self, own: &mut std::collections::BTreeMap<String, u8>) {
+        for board in &mut self.boards {
+            if let Some(level) = &mut board.brightness {
+                *level = *own.entry(board.name.clone()).or_insert(*level);
+            }
+        }
     }
     pub fn names(&self) -> Vec<&str> {
         self.boards.iter().map(|b| b.name.as_str()).collect()
