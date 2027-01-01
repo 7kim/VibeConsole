@@ -537,7 +537,6 @@ pub fn off_when_emulated(device: &str) -> Result<()> {
 
 pub struct LockLights {
     leds: Vec<Led>,
-    lit: Option<bool>,
     /// Chosen lights no keyboard offers, as messages (v7 ticket 128).
     pub missing: Vec<String>,
 }
@@ -618,6 +617,8 @@ pub fn macro_leds(driver: &Path) -> Vec<Led> {
 pub struct Led {
     pub name: String,
     was: bool,
+    /// What it shows now; None: its own state.
+    lit: Option<bool>,
     write: Box<dyn FnMut(bool) -> io::Result<()> + Send>,
 }
 impl Led {
@@ -629,6 +630,7 @@ impl Led {
         Self {
             name: name.to_owned(),
             was,
+            lit: None,
             write,
         }
     }
@@ -674,7 +676,6 @@ impl LockLights {
     pub fn with(leds: Vec<Led>) -> Self {
         Self {
             leds,
-            lit: None,
             missing: Vec::new(),
         }
     }
@@ -691,31 +692,41 @@ impl LockLights {
     pub fn caps_lock(&self) -> bool {
         self.leds.iter().any(|l| l.name.ends_with("Caps Lock"))
     }
-    /// Light every LED or put it out; nothing is sent when it already shows that. A keyboard
-    /// whose write fails (unplugged) is dropped and the others keep showing (v7 ticket 114);
-    /// only when none is left is it an error.
+    /// A pattern as it is `ms` milliseconds in. v9 ticket 207: a Razer keyboard's lights stay on
+    /// instead of blinking: a write or two every second still made a BlackWidow drop off USB.
+    pub fn show_light(&mut self, light: crate::status::Light, ms: u64) -> io::Result<()> {
+        let on = crate::status::light_on(light, ms);
+        self.show_each(|led| match led.name.contains("Razer") {
+            true => light != crate::status::Light::Off,
+            false => on,
+        })
+    }
+    /// Light every LED or put it out.
     pub fn show(&mut self, on: bool) -> io::Result<()> {
-        if self.lit == Some(on) {
-            return Ok(());
-        }
+        self.show_each(|_| on)
+    }
+    /// Nothing is sent to an LED that already shows what it should. A keyboard whose write
+    /// fails (unplugged) is dropped and the others keep showing (v7 ticket 114); only when none
+    /// is left is it an error.
+    fn show_each(&mut self, wanted: impl Fn(&Led) -> bool) -> io::Result<()> {
         let mut failed = None;
-        self.leds.retain_mut(|led| match (led.write)(on) {
-            Ok(()) => true,
-            Err(e) => {
-                failed = Some(e);
-                false
+        self.leds.retain_mut(|led| {
+            let on = wanted(led);
+            if led.lit == Some(on) {
+                return true;
             }
+            led.lit = Some(on);
+            (led.write)(on).map_err(|e| failed = Some(e)).is_ok()
         });
         if let (Some(error), true) = (failed, self.leds.is_empty()) {
             return Err(error);
         }
-        self.lit = Some(on);
         Ok(())
     }
     /// Each LED back to what it showed before VibeConsole lit it.
     pub fn restore(&mut self) {
-        if self.lit.take().is_some() {
-            for led in &mut self.leds {
+        for led in &mut self.leds {
+            if led.lit.take().is_some() {
                 let _ = (led.write)(led.was);
             }
         }

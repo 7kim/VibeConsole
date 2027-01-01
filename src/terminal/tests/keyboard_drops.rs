@@ -39,7 +39,7 @@ impl Desk {
             ..DevicePatterns::default()
         };
         assert!(patterns.rgb_in_step, "on as shipped");
-        patterns.keyboard[2] = crate::status::Light::Steady;
+        patterns.keyboard[2] = crate::status::Light::SlowPulse;
         patterns.rgb_devices[0].on = true;
         patterns.rgb_devices[2].on = true;
         ui.lights.devices = Some(patterns);
@@ -100,6 +100,8 @@ fn in_step_the_keyboard_gets_its_own_breath_once() {
     desk.lights_after(1, 5);
     let breath = desk.board(1).join("matrix_effect_breath");
     std::fs::write(&breath, "").unwrap();
+    let small = desk.board(1).join("macro_led_state");
+    std::fs::write(&small, "").unwrap();
     let pad = desk
         .dir
         .join("accessory/0003:1532:0C04.0001/matrix_effect_static");
@@ -111,6 +113,11 @@ fn in_step_the_keyboard_gets_its_own_breath_once() {
     }
     assert!(frames.len() > 4, "the mousepad stays in step: {frames:?}");
     assert_eq!(std::fs::read(&breath).unwrap(), b"", "sent once");
+    for _ in 0..12 {
+        desk.ui.show_lights();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read(&small).unwrap(), b"", "the M light too");
     let fixed = desk.board(1).join("matrix_effect_static");
     assert_eq!(std::fs::read(fixed).unwrap(), b"", "no frames");
 }
@@ -182,4 +189,36 @@ fn a_dropping_keyboard_is_not_written_to_and_keeps_its_own_values() {
     desk.ui.show_lights();
     assert_eq!(read(&desk, 2, "matrix_brightness"), "200");
     assert_eq!(read(&desk, 2, "macro_led_state"), "0");
+}
+
+/// Thinking pulses a light once a second: on a Razer keyboard that was a command each time.
+#[test]
+fn a_razer_keyboards_small_lights_stay_on_instead_of_blinking() {
+    use crate::keyboard::{Led, LockLights};
+    use crate::status::Light;
+    let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let led = |name: &'static str| {
+        let writes = writes.clone();
+        let write = move |on| {
+            writes.lock().unwrap().push((name, on));
+            Ok(())
+        };
+        Led::new(&format!("{name}: Scroll Lock"), false, Box::new(write))
+    };
+    let mut lights = LockLights::with(vec![led("Razer BlackWidow"), led("Plain")]);
+    for ms in [1000, 2000, 3000] {
+        lights.show_light(Light::SlowPulse, ms).unwrap();
+    }
+    let sent = std::mem::take(&mut *writes.lock().unwrap());
+    assert_eq!(
+        sent,
+        [
+            ("Razer BlackWidow", true),
+            ("Plain", false),
+            ("Plain", true),
+            ("Plain", false)
+        ]
+    );
+    lights.show_light(Light::Off, 4000).unwrap();
+    assert_eq!(*writes.lock().unwrap(), [("Razer BlackWidow", false)]);
 }

@@ -425,10 +425,7 @@ impl Lights {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        let shown = self
-            .lock_lights
-            .as_mut()
-            .map(|l| l.show(crate::status::light_on(light, ms)));
+        let shown = self.lock_lights.as_mut().map(|l| l.show_light(light, ms));
         if let Some(Err(error)) = shown {
             self.lock_lights = None; // dropping it restores what it can
             *notice = format!("Keyboard light: {error}; given up");
