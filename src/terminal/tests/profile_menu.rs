@@ -81,3 +81,35 @@ fn exporting_onto_another_profiles_file_asks_first() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// 1 Jan bug hunt, 2: deleting the locked profile with the same app focused leaves Default in
+/// the running session, and the Xbox button can lock again.
+#[test]
+fn a_deleted_locked_profile_leaves_the_session() {
+    let (dir, mut ui, _ran, _) = configure_session("delete-locked-live");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.profiles.push(mappings::Profile {
+        name: "Firefox".into(),
+        apps: vec!["firefox.desktop".into()],
+        mappings: Vec::new(),
+    });
+    config.lock = Some(mappings::Lock::Profile("Firefox".into()));
+    mappings::save_config(&path, &config).unwrap();
+    let focus = |ui: &mut Terminal| {
+        let config = ui.config().unwrap();
+        ui.follow_focus(&config, Ok(Some("firefox.desktop".into())))
+            .unwrap();
+    };
+    focus(&mut ui);
+    assert_eq!(ui.profile.as_deref(), Some("Firefox"));
+
+    delete_profile(&path, "Firefox").unwrap();
+    focus(&mut ui);
+    assert_eq!(ui.profile, None);
+    ui.guide_action(crate::gamepad::GuideAction::ToggleLock)
+        .unwrap();
+    let lock = mappings::load_config(&path).unwrap().lock;
+    assert_eq!(lock, Some(mappings::Lock::Default));
+    std::fs::remove_dir_all(dir).unwrap();
+}
