@@ -9,7 +9,7 @@ description: Use when the user pastes or asks about `vibeconsole doctor` output,
 
 | Line | Meaning | Fix |
 |---|---|---|
-| `uinput read/write` not ready | VibeConsole can't make a virtual keyboard | `sudo modprobe uinput` and `sudo setfacl -m "u:$USER:rw" /dev/uinput` |
+| `uinput read/write` not ready, or `uinput permission/device failure` | VibeConsole can't make a virtual keyboard | 8 System › Problems, or `pkexec vibeconsole uinput-access install` (or `sudo vibeconsole uinput-access install`). It loads the uinput module if needed and writes the udev rule that lasts across reboots. An administrator's own setting is named and kept. |
 | `MIDI unavailable` · `is not connected` | the USB check did not find the Akai | Replug the Akai. |
 | `MIDI unavailable` · `unavailable; check lsusb`, `lsusb could not run`, or `lsusb output is not UTF-8` | the USB check could not confirm the Akai | Run `lsusb -d 09e8:1049` and check its output. If the command is missing, install `usbutils`. |
 | `MIDI unavailable` · `MIDI support could not be initialized` | ALSA sequencer initialization failed | Check that `/dev/snd/seq` exists and your user can read and write it. |

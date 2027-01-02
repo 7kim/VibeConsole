@@ -1,6 +1,6 @@
 ---
 name: vibeconsole-add-controller
-description: Use when the user wants to add a new controller to VibeConsole (another MIDI keyboard or pad controller, a gamepad, "set up my new controller"): walks them through choosing it, Detect, Configure and profile export/import, never by editing config files.
+description: Use when the user wants to add a new controller to VibeConsole (another MIDI keyboard or pad controller, a gamepad, a numpad, pedal, macro pad or presenter, "set up my new controller"): walks them through choosing it, Detect, Configure and profile export/import, never by editing config files.
 ---
 
 # Add a controller
@@ -9,9 +9,9 @@ The user does the steps; you say which menu row or command comes next and read b
 
 ## What VibeConsole can use
 
-- **A MIDI device** (keyboard, pad controller): yes. Pads, keys, knobs and joysticks get their own mappings per device. Only the Akai MPK mini 3 gets lights, octave and program features.
+- **A MIDI device** (keyboard, pad controller): yes. Pads, keys, knobs and joysticks get their own mappings per device. A sustain pedal on that device is a MIDI control too: learn it on Learn a knob. Only the Akai MPK mini 3 gets lights, octave and program features.
 - **A gamepad** Linux reports as one (Xbox, and most others): yes, under the Xbox controller's button names (Ⓐ is the bottom face button).
-- **Any other HID device** (a button box, a foot pedal that isn't MIDI): not yet. Say so; don't work around it.
+- **A button device** (a USB or Bluetooth numpad, pedal, macro pad or presenter that sends keys, and is not a gamepad or a pointer): yes, up to 4. Each key is a control. Add it in 5 Devices › Add a button device.
 
 ## A MIDI device
 
@@ -26,6 +26,13 @@ The user does the steps; you say which menu row or command comes next and read b
 1. **Plug it in or pair it** (VibeConsole never pairs devices), then `vibeconsole doctor`: it shows on the Xbox controller line. If that line says "gilrs default mapping · LT and RT may not register", the triggers may not work on this pad; say so.
 2. **See its controls.** `vibeconsole describe` lists the Xbox controller's controls by name; 5 Devices › /detect shows each press live.
 3. **Tune and assign.** 7 Xbox sets sticks, triggers and rumble. 2 Mappings › /configure assigns buttons; its Edit saved assignment lists the built-in default buttons, which can be changed.
+4. **Try them** in 5 Devices › /practice, as in step 5 of "A MIDI device".
+
+## A button device
+
+1. **Plug it in.** USB or Bluetooth. VibeConsole never pairs devices.
+2. **Add it.** 5 Devices › **Add a button device**. Press a key on that device, then confirm from a different physical keyboard (Enter) or a gamepad (A). Esc or B cancels. At most 4 can be added.
+3. **Assign its keys.** 2 Mappings › /configure › **Learn a numpad or button key**: press a key on the added device, pick the action.
 4. **Try them** in 5 Devices › /practice, as in step 5 of "A MIDI device".
 
 ## Then
