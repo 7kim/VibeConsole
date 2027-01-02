@@ -10,8 +10,9 @@ cd "$(dirname "$0")/.."
 cargo build --release --quiet -p vibeconsole-xbox
 case " $* " in *" --list "*) exec target/release/vibeconsole-xbox "$@" ;; esac
 # Refused here (a bad argument, no such controller, another driver): the service keeps running.
-target/release/vibeconsole-xbox --check "$@"
+# The lock file is owner-only, so --check runs as root.
 sudo -v
+sudo target/release/vibeconsole-xbox --check "$@"
 systemctl --user stop vibeconsole.service
 # Ctrl+C is for the driver: the script waits for it, then restarts the service.
 trap ':' INT
