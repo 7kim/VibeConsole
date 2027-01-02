@@ -2,8 +2,9 @@
 //! Every test reads made-up lights in its own folder, never this computer's.
 use super::*;
 
-/// Sets each keyboard's Caps Lock light, as the kernel shows them.
+/// Forces LED fallback and sets each keyboard's fake Caps Lock light.
 pub(super) fn lights(ui: &mut Terminal, dir: &Path, on: &[bool]) {
+    ui.script.as_mut().unwrap().caps_lock_reply = None;
     ui.passwords.leds = dir.join("leds");
     for (i, on) in on.iter().enumerate() {
         let light = ui.passwords.leds.join(format!("input{i}::capslock"));
@@ -68,9 +69,9 @@ fn until_typed(ui: &mut Terminal) {
     }
 }
 
-/// Caps Lock pressed while the held keys were let go and the window was checked still counts.
+/// Caps Lock pressed while held keys were being released still counts.
 #[test]
-fn caps_lock_is_read_after_the_window_was_checked() {
+fn caps_lock_is_read_after_held_keys_are_released() {
     let (dir, mut ui, _clock) = password_session("caps-late");
     lights(&mut ui, &dir, &[false]);
     let light = ui.passwords.leds.join("input0::capslock/brightness");
@@ -153,13 +154,18 @@ fn an_option_that_changes_shift_types_nothing_until_caps_lock_is_off() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A computer with no Caps Lock light keeps its passwords, with a word about it.
+/// If both state sources fail, a password must not be sent with guessed casing.
 #[test]
-fn without_a_caps_lock_light_it_is_typed_as_before_with_a_notice() {
+fn without_caps_lock_state_no_password_is_typed() {
     let (dir, mut ui, _clock) = password_session("caps-no-light");
+    lights(&mut ui, &dir, &[]);
     let before = recorded(&ui);
     enter_pin(&mut ui);
-    until_notice(&mut ui, "typed; no keyboard shows whether Caps Lock is on");
-    assert_eq!(typed_text(&ui, before), format!("{TEST_PASSWORD}\n"));
+    until_typed(&mut ui);
+    assert_eq!(recorded(&ui), before, "nothing should be typed");
+    until_notice(
+        &mut ui,
+        "nothing typed: keyboard output: Caps Lock state is unavailable",
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

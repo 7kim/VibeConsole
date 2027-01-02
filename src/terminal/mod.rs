@@ -9541,6 +9541,7 @@ impl Host for Terminal {
                 [.., "org.vibeconsole.Windows.Focused"] if play.app.is_some() => {
                     return Ok(format!("('{}',)", play.app.unwrap_or_default()));
                 }
+                [.., "org.vibeconsole.Windows.CapsLock"] => return play.caps_lock_reply(),
                 [.., "org.gnome.ScreenSaver.GetActive"] => {
                     return play
                         .locked
@@ -14746,7 +14747,7 @@ fn keyboard_leds_menu(ui: &mut impl Ui, chosen: &mut [bool; 4]) -> Result<()> {
             .collect::<Vec<_>>();
         rows.push("Back".into());
         let title = "Keyboard lights that show agent status (none on: Scroll Lock, else Caps Lock)\n\
-                     When the Caps Lock LED (including automatic fallback) has shown status, saved password typing is disabled until VibeConsole restarts.\n\
+                     When the Caps Lock LED (including automatic fallback) has shown status, saved passwords need Caps Lock state from the GNOME extension until VibeConsole restarts.\n\
                      G light (Fn+F10): unavailable: lighting it turns on Razer game mode, which turns off the Super key\n\
                      RGB: its own rows below (Keyboard RGB), with a resting effect you pick";
         match choose_at(ui, title, &rows, at)? {

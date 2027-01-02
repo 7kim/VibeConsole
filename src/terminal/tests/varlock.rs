@@ -172,23 +172,43 @@ fn a_locked_missing_or_slow_varlock_says_so_and_types_nothing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Typed with Caps Lock on, it still arrives the way varlock has it.
+/// GNOME knows the lock state even without a keyboard LED.
 #[test]
-fn varlocks_password_arrives_as_kept_there_with_caps_lock_on() {
+fn varlock_password_keeps_its_case_without_a_keyboard_led() {
     let (dir, mut ui, _clock) = password_session("varlock-caps");
     ui.passwords.varlock = fake(&dir).varlock;
     saved::choose_item(&*ui.passwords.store, "login", "LOGIN_PW").unwrap();
     let mut config = mappings::load_config(&ui.path).unwrap();
     config.passwords = vec![from_varlock(&dir)];
     config.varlock_dir = Some(dir.join("secrets").to_str().unwrap().into());
+    *config
+        .mappings
+        .iter_mut()
+        .find_map(|mapping| match &mut mapping.action {
+            crate::actions::Action::Password { enter, .. } => Some(enter),
+            _ => None,
+        })
+        .unwrap() = false;
     mappings::save_config(&ui.path, &config).unwrap();
-    caps_lock::lights(&mut ui, &dir, &[true]);
+    caps_lock::lights(&mut ui, &dir, &[]);
+    ui.script.as_mut().unwrap().caps_lock_reply = Some("(true,)");
     let before = recorded(&ui);
     press_login(&mut ui);
     xbox_taps(&mut ui, &[0, 1, 2, 3, 0, 1]);
     until_notice(&mut ui, "Saved password login: typed");
     let typed = caps_lock::with_caps(&typed_text(&ui, before));
-    assert!(typed == format!("{VALUE}\n"), "the wrong text arrived");
+    assert!(typed == VALUE, "the wrong text arrived with Caps Lock on");
+
+    ui.script.as_mut().unwrap().caps_lock_reply = Some("(false,)");
+    let before = recorded(&ui);
+    xbox(&mut ui, Control::button(4), true);
+    xbox_taps(&mut ui, &[5]);
+    until_notice(&mut ui, "Saved password login: typed");
+    xbox(&mut ui, Control::button(4), false);
+    assert!(
+        typed_text(&ui, before) == VALUE,
+        "the wrong text arrived with Caps Lock off"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -24320,7 +24320,7 @@ fn keyboard_lights_menu_chooses_leds_and_names_g_and_rgb_unavailable() {
     );
     assert!(ui.screens.iter().any(|s| {
         s.contains("Caps Lock LED (including automatic fallback)")
-            && s.contains("saved password typing is disabled")
+            && s.contains("saved passwords need Caps Lock state from the GNOME extension")
     }));
     let leds = mappings::load_config(&path)
         .unwrap()
@@ -33135,6 +33135,7 @@ pub(super) struct Play {
     pub(super) layout: Option<&'static str>,
     /// The keyboard's xkb options, as GNOME prints them.
     pub(super) options: Option<&'static str>,
+    pub(super) caps_lock_reply: Option<&'static str>,
     /// v9 ticket 47: the lock watcher starts; the test feeds its `gdbus monitor` lines
     /// through `lock_lines` (dropping it ends the watcher). Off: it never starts.
     pub(super) lock_watch: bool,
@@ -33144,6 +33145,13 @@ pub(super) struct Play {
     /// v9 ticket 48: the lock is asked through this stand-in for `gdbus` (GNOME and logind
     /// both) instead of `locked`.
     pub(super) lock_runner: Option<vibeconsole_core::gamepad::Runner>,
+}
+impl Play {
+    pub(super) fn caps_lock_reply(&self) -> Result<String> {
+        self.caps_lock_reply
+            .map(str::to_owned)
+            .ok_or("no Caps Lock state scripted".into())
+    }
 }
 impl Terminal {
     pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
@@ -35718,6 +35726,7 @@ fn password_session(name: &str) -> (PathBuf, Terminal, crate::gamepad::Clock) {
         locked: Some(false),
         layout: Some("us"),
         options: Some("@as []"),
+        caps_lock_reply: Some("(false,)"),
         ..Play::default()
     });
     (dir, ui, clock)

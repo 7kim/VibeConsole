@@ -359,14 +359,16 @@ impl Terminal {
             self.password_refused(&name, &"validation: no PIN was entered in time");
         }
     }
-    /// Whether Caps Lock is on; None: no keyboard has a light that shows it. An error: they
-    /// have one and it doesn't tell, so a password could arrive in the wrong case.
-    fn caps_lock(&self, options: Option<&str>) -> Result<Option<bool>> {
-        // ponytail: for all keyboards, also when one VibeConsole didn't light still shows it.
+    fn caps_lock(&mut self, options: Option<&str>) -> Result<bool> {
+        use vibeconsole_core::system::{desktop, lights};
+        if let Some(on) = desktop::caps_lock_state(on_bus(|args| Host::run(self, args))) {
+            return lights::caps_lock_for_typing(on, options);
+        }
         if self.lights.caps_lit {
             return Err("keyboard output: Caps Lock's light was a status light in this run, so it may not show whether Caps Lock is on; choose another keyboard light in 3 Agents › Status lights, then restart VibeConsole".into());
         }
-        vibeconsole_core::system::lights::caps_lock(&self.passwords.leds, options)
+        lights::caps_lock(&self.passwords.leds, options)?
+            .ok_or_else(|| "keyboard output: Caps Lock state is unavailable; update and enable the VibeConsole window extension or connect a keyboard that reports Caps Lock".into())
     }
     /// The layout that types `secret` and the keyboard's options (None: unread): checked before
     /// anything is let go or typed.
@@ -374,7 +376,6 @@ impl Terminal {
         let layout = layout(self)?;
         layout.strokes(secret, false)?;
         let options = Host::run(self, &XKB_OPTIONS).ok();
-        self.caps_lock(options.as_deref())?;
         if self.modes.suspended() || !self.modes.wanted_run() || self.output.is_none() {
             return Err("keyboard output: paused".into());
         }
@@ -410,16 +411,17 @@ impl Terminal {
         if let Some(Err(error)) = self.output.as_mut().map(|o| o.clear_way()) {
             return self.password_refused(name, &error);
         }
-        // Again, just before the first key.
-        if let Err(error) = self.password_window(name) {
-            return self.password_refused(name, &error);
-        }
-        let caps = self.caps_lock(options.as_deref());
-        let strokes = caps.and_then(|caps| Ok((caps, layout.strokes(secret, caps == Some(true))?)));
-        let (caps, mut strokes) = match strokes {
+        let strokes = self
+            .caps_lock(options.as_deref())
+            .and_then(|caps| layout.strokes(secret, caps));
+        let mut strokes = match strokes {
             Ok(strokes) => strokes,
             Err(error) => return self.password_refused(name, &error),
         };
+        // Reading Caps Lock can wait on the desktop. Check focus and the lock again after it.
+        if let Err(error) = self.password_window(name) {
+            return self.password_refused(name, &error);
+        }
         if enter {
             strokes.push((false, vibeconsole_core::key::Key::KEY_ENTER));
         }
@@ -429,15 +431,7 @@ impl Terminal {
         };
         self.passwords.end();
         match typed {
-            Ok(()) => {
-                let unknown = match caps {
-                    None => {
-                        "; no keyboard shows whether Caps Lock is on: if it was, the letters are in the wrong case"
-                    }
-                    Some(_) => "",
-                };
-                self.notice = format!("Saved password {name}: typed{unknown}");
-            }
+            Ok(()) => self.notice = format!("Saved password {name}: typed"),
             Err(error) => self.password_output_failed(
                 &format!("Saved password {name}: stopped, and part of it may be in the window"),
                 &error,

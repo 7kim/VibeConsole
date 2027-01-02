@@ -672,6 +672,14 @@ pub fn focused_app(mut gdbus: impl FnMut(&[String]) -> Result<String>) -> Result
     }
     Ok(Some(id.to_owned()))
 }
+/// The session's lock state from GNOME Shell, independent of keyboard LEDs.
+pub fn caps_lock_state(mut gdbus: impl FnMut(&[String]) -> Result<String>) -> Option<bool> {
+    match gdbus(&windows_call("CapsLock", &[])).ok()?.trim() {
+        "(true,)" => Some(true),
+        "(false,)" => Some(false),
+        _ => None,
+    }
+}
 /// v7.7 ticket 208: the focused window's title through the window extension (an older
 /// extension without `FocusedTitle` answers with an error: unavailable).
 pub fn focused_title(mut gdbus: impl FnMut(&[String]) -> Result<String>) -> Result<String> {
