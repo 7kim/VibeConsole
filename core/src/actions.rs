@@ -2,7 +2,7 @@ use crate::Result;
 use crate::projects::same;
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -3446,13 +3446,50 @@ pub fn value_path_allowed(path: &str, home: &Path) -> Result<()> {
     }
 }
 /// Write `contents` so readers see the old or the new file, never a partial one.
+/// Each writer stages in its own 0600 file (`.<pid>.<n>.vibeconsole-tmp`), so overlapping
+/// processes never share a temp name. The published file keeps `fs::write`'s umask mode.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".vibeconsole-tmp");
-    (fs::write(&temporary, contents).and_then(|()| fs::rename(&temporary, path))).map_err(|e| {
-        let _ = fs::remove_file(&temporary);
-        e.into()
-    })
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut last = None;
+    for _ in 0..64 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(format!(".{}.{n}.vibeconsole-tmp", std::process::id()));
+        let temporary = PathBuf::from(temporary);
+        match write_staging(&temporary, contents) {
+            Ok(()) => {
+                let published = crate::system::files::umask_mode();
+                return fs::rename(&temporary, path)
+                    .and_then(|()| crate::system::files::set_mode(path, published))
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&temporary);
+                        e.into()
+                    });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(e.into());
+            }
+        }
+    }
+    Err(last
+        .unwrap_or_else(|| io::Error::other("no free staging name"))
+        .into())
+}
+
+/// Creates a new owner-only staging file and writes `contents` into it.
+fn write_staging(path: &Path, contents: &str) -> io::Result<()> {
+    let mut file = crate::system::files::owner_only(&mut fs::OpenOptions::new())
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(e) = file.write_all(contents.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `command` runs as given: `sh -c <line>` for a terminal command, or a program and its
@@ -11417,5 +11454,110 @@ mod ensure_tests {
             "tmux: agent window a.b isn't in session vibe"
         );
         assert_eq!(calls, ["has-session -t =vibe", listing]);
+    }
+}
+
+#[cfg(test)]
+mod write_atomic_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn payload(writer: usize) -> String {
+        format!("W{writer:02}-")
+            + &char::from(b'A' + writer as u8).to_string().repeat(20_000)
+            + "\n"
+    }
+
+    /// Overlapping writers of one path never publish mixed, partial or unreadable text, and
+    /// a staging file is this user's alone (0600).
+    #[test]
+    fn concurrent_atomic_writes_never_publish_mixed_or_partial_files() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-write-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent-demo");
+        let payloads: Vec<String> = (0..8).map(payload).collect();
+        let finished = AtomicUsize::new(0);
+        let saw_temp = AtomicBool::new(false);
+        let bad = std::sync::Mutex::new(None::<String>);
+
+        std::thread::scope(|scope| {
+            for (writer, text) in payloads.iter().enumerate() {
+                let path = path.clone();
+                let finished = &finished;
+                scope.spawn(move || {
+                    for _ in 0..80 {
+                        write_atomic(&path, text).unwrap_or_else(|e| {
+                            panic!("writer {writer}: {e}");
+                        });
+                    }
+                    finished.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            let path = path.clone();
+            let dir = dir.clone();
+            let payloads = payloads.clone();
+            let finished = &finished;
+            let saw_temp = &saw_temp;
+            let bad = &bad;
+            scope.spawn(move || {
+                while finished.load(Ordering::Relaxed) < 8 {
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && !text.is_empty()
+                        && !payloads.iter().any(|payload| payload == &text)
+                    {
+                        *bad.lock().unwrap() = Some(format!(
+                            "published {} bytes starting {:?}",
+                            text.len(),
+                            text.chars().take(24).collect::<String>()
+                        ));
+                        return;
+                    }
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if !name.to_string_lossy().contains(".vibeconsole-tmp") {
+                                continue;
+                            }
+                            saw_temp.store(true, Ordering::Relaxed);
+                            if let Ok(meta) = entry.metadata() {
+                                let mode = meta.permissions().mode() & 0o777;
+                                if mode & 0o077 != 0 {
+                                    *bad.lock().unwrap() = Some(format!(
+                                        "staging file {} has mode {mode:o}",
+                                        entry.path().display()
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        if let Some(why) = bad.lock().unwrap().clone() {
+            panic!("{why}");
+        }
+        let published = fs::read_to_string(&path).unwrap();
+        assert!(
+            payloads.iter().any(|payload| payload == &published),
+            "final file is mixed or partial ({} bytes)",
+            published.len()
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".vibeconsole-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging files left: {leftovers:?}");
+        assert!(
+            saw_temp.load(Ordering::Relaxed),
+            "the reader never saw a staging file, so its mode was not checked"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

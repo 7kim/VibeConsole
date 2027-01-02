@@ -15264,18 +15264,16 @@ fn sequence_step_edits_stay_in_the_sequence_until_update_prompt() {
         b"Saved plan.\n"
     );
     assert!(!prompts.join(".plan.sequence-edit").exists());
-    // The prompt's write fails (a folder takes its staging name, so also for root, which
-    // writes into a read-only folder anyway).
-    let staging = prompts.join("plan.vibeconsole-tmp");
-    std::fs::create_dir(&staging).unwrap();
+    // The prompt's write fails (the prompt path is a folder, so rename cannot replace
+    // it, also for root, which writes into a read-only folder anyway).
+    std::fs::remove_file(prompts.join("plan")).unwrap();
+    std::fs::create_dir(prompts.join("plan")).unwrap();
     let keys = [vec![Enter], vec![Down; 5], vec![Enter, Down, Enter]].concat();
     let (result, _) = run(keys, &own, false);
-    std::fs::remove_dir(&staging).unwrap();
     assert!(result.unwrap_err().to_string().contains("file I/O"));
-    assert_eq!(
-        std::fs::read(prompts.join("plan")).unwrap(),
-        b"Saved plan.\n"
-    );
+    assert!(prompts.join("plan").is_dir());
+    std::fs::remove_dir(prompts.join("plan")).unwrap();
+    std::fs::write(prompts.join("plan"), "Saved plan.\n").unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
