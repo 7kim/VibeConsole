@@ -47,11 +47,11 @@ description = "cargo-gate when it is installed, else its stages with plain cargo
 run = '''
 if command -v cargo-gate >/dev/null; then exec cargo-gate; fi
 set -e
-cargo fmt --check
+cargo fmt --all --check
 CARGO_BUILD_WARNINGS=deny cargo check --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets
 .github/scripts/clippy-budget.sh
-cargo test --locked
+.github/scripts/cargo-test.sh --locked --workspace
 '''
 
 [tasks.check]
