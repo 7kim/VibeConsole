@@ -93,18 +93,21 @@ Device numbers can change. VibeConsole discovers the matching port; close other 
 
 ### Keyboard permissions
 
+VibeConsole's virtual keyboard needs read and write access to `/dev/uinput`. The `.deb` and the AUR package ship `/usr/lib/udev/rules.d/70-vibeconsole-uinput.rules` (systemd gives the signed-in user access) and `/usr/lib/modules-load.d/vibeconsole-uinput.conf` (loads the module at boot). The `.rpm`, the AppImage and a source install do not; the repair below writes the same two files under `/etc` when they are missing.
+
 Check output access:
 
 ```bash
 test -r /dev/uinput && test -w /dev/uinput && echo "uinput access ready"
 ```
 
-If needed, load uinput and grant temporary access:
+If it is not ready, repair it so the access lasts across reboots. 8 System › Problems runs the same repair through `pkexec`:
 
 ```bash
-sudo modprobe uinput
-sudo setfacl -m "u:$(id -un):rw" /dev/uinput
+sudo vibeconsole uinput-access install
 ```
+
+The repair writes only what is missing: `/etc/modules-load.d/vibeconsole-uinput.conf` and `/etc/udev/rules.d/70-vibeconsole-uinput.rules`. It loads the module if needed, applies the rule, and checks that your account can open `/dev/uinput`. An administrator's own setting is named and kept. A failed repair is undone. `doctor` reports the same check as `uinput read/write` when it is ready, and as `uinput permission/device failure` when it is not.
 
 ### setup first time
 ```bash
@@ -117,7 +120,7 @@ vibeconsole startup-enable
 vibeconsole startup-start
 ```
 
-Recheck afterward. The ACL may need reapplying after reboot or device-node recreation; VibeConsole does not install persistent permission rules. Physical shortcut recording separately needs read access to the detected `/dev/input/event*` keyboard nodes. Recording errors identify the missing access; menu-based key selection remains available.
+Physical shortcut recording separately needs read access to the detected `/dev/input/event*` keyboard nodes. Recording errors identify the missing access; menu-based key selection remains available.
 
 ---
 
@@ -419,6 +422,7 @@ Use `./target/debug/vibeconsole` for the current local build. After installation
 | `vibeconsole xbox-driver <xpad\|xone>` | Switch the Xbox controller's driver (as root; 7 Xbox › Xbox driver runs it through pkexec) |
 | `vibeconsole xbox-driver-switch <xpad\|xone>` | The 7 Xbox page's switch from a terminal: asks `[y/N]`, then says which driver holds the controller |
 | `vibeconsole xbox-light-rule <install\|remove>` | The udev rule that makes xone's Xbox button light writable (as root) |
+| `vibeconsole uinput-access install` | Load uinput if needed and add the udev rule that lets the signed-in user send keys, after reboots too (as root; 8 System › Problems runs it through pkexec) |
 | `vibeconsole --help` / `-h` / `help` | Show grouped CLI help (colored in a terminal; plain when piped or with `NO_COLOR`) |
 | `vibeconsole --version` / `-V` / `-v` / `version` | Show the version, spec version, last ticket and commit |
 
@@ -487,7 +491,7 @@ Do not concurrently edit an active configuration. A process killed during a save
 | Current program unresolved | Wait for detection; identical presets or edited RAM may require explicit `/prog-select` |
 | First tap does nothing | Check the header says `RUNNING` and the program is verified; a pad held through Run/resume fires only when pressed again |
 | Unexpected pad identity | Inspect emitted channel/note/release; do not assume the original bank labels apply to every preset |
-| Cannot create keyboard | Check `/dev/uinput` access; do not run the full application as root |
+| Cannot create keyboard | Repair `/dev/uinput` access in 8 System › Problems, or run `sudo vibeconsole uinput-access install`; do not run the full application as root |
 | Cannot record shortcut | Check the named physical keyboard node's read permission or select keys through menus |
 | Shift works in an editor but not Flow | Use **Start or repair Wispr Flow**; verify actual push-to-talk separately. Official AppImage: check Flow's shortcut was approved in GNOME's shortcut dialog (`doctor --all` says whether it is the one recorded in VibeConsole) |
 | Installed command behaves differently | Rebuild, quit VibeConsole, then install the new local executable |
