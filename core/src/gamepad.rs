@@ -252,6 +252,14 @@ pub fn combo_buttons(combo: Control) -> Option<[Control; 2]> {
 
 type TimedEvent = (Event, std::time::Instant);
 
+/// Kernel stamps can run backwards (gilrs rumble writes, a rejected stamp replaced by
+/// "now"). `duration_since` saturates on this Rust, so a reversed pair looks simultaneous
+/// and would panic again if a later std reintroduced that. The gap is the absolute distance.
+fn instant_gap(a: std::time::Instant, b: std::time::Instant) -> std::time::Duration {
+    a.saturating_duration_since(b)
+        .max(b.saturating_duration_since(a))
+}
+
 struct ComboWait {
     since: std::time::Instant,
     released: Option<TimedEvent>,
@@ -363,7 +371,7 @@ impl ButtonCombos {
                     .waiting
                     .iter()
                     .filter_map(|(&other, wait)| {
-                        if wait.released.is_some() || now.duration_since(wait.since) > window {
+                        if wait.released.is_some() || instant_gap(now, wait.since) > window {
                             return None;
                         }
                         let combo = button_combo(button, other)?;
@@ -416,7 +424,9 @@ impl ButtonCombos {
     pub fn tick(&mut self, now: std::time::Instant, ms: u16) -> Vec<TimedEvent> {
         let mut events = Vec::new();
         for (button, wait) in std::mem::take(&mut self.waiting) {
-            if now.duration_since(wait.since) >= std::time::Duration::from_millis(ms.into()) {
+            if now.saturating_duration_since(wait.since)
+                >= std::time::Duration::from_millis(ms.into())
+            {
                 events.extend(wait.into_events(button));
             } else {
                 self.waiting.insert(button, wait);
@@ -520,9 +530,19 @@ impl Taps {
                 let c = decides_as(*c);
                 match self.buttons.remove(&c) {
                     Some(Deciding::Down {
-                        double: true, tap, ..
+                        since,
+                        double: true,
+                        tap,
+                        ..
                     }) => {
-                        self.buttons.insert(c, Deciding::Up { at: now, tap });
+                        // A reversed stamp must not start the double-tap wait before the press.
+                        self.buttons.insert(
+                            c,
+                            Deciding::Up {
+                                at: now.max(since),
+                                tap,
+                            },
+                        );
                         Vec::new()
                     }
                     Some(Deciding::Down { tap, .. }) => vec![Event::Press(tap), up(tap)],
@@ -543,7 +563,7 @@ impl Taps {
         defer: impl Fn(Control) -> bool,
     ) -> Vec<Event> {
         let after = |at: std::time::Instant, ms: u16| {
-            now.duration_since(at) >= std::time::Duration::from_millis(ms.into())
+            now.saturating_duration_since(at) >= std::time::Duration::from_millis(ms.into())
         };
         let mut events = Vec::new();
         self.buttons.retain(|c, deciding| match *deciding {
@@ -6206,6 +6226,86 @@ mod tests {
         );
         assert_eq!(combos.tick(at(451), 50), [(Event::Press(a), at(400))]);
         assert_eq!(combos.tick(at(501), 50), [(Event::Press(b), at(451))]);
+    }
+
+    /// Out-of-order report stamps must not panic or treat a gap wider than the combo
+    /// window as a combo, fire a hold early, or turn a late press into a double-tap.
+    #[test]
+    fn out_of_order_instants_keep_combo_tap_and_hold_decisions() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let a = Control::button(0);
+        let b = Control::button(1);
+        let combo = button_combo(a, b).unwrap();
+        let mapped = &[combo];
+        let up = |c| Event::Release(c, ReleaseType::ButtonUp);
+
+        let mut combos = ButtonCombos::default();
+        assert!(
+            combos
+                .event(Event::Press(a), at(100), 50, mapped)
+                .is_empty()
+        );
+        // Later event, earlier stamp, 100 ms apart: not a combo.
+        assert!(
+            combos.event(Event::Press(b), at(0), 50, mapped).is_empty(),
+            "stamps 100 ms apart are not a combo"
+        );
+        assert!(combos.tick(at(0), 50).is_empty(), "tick before the press");
+        assert_eq!(combos.tick(at(50), 50), [(Event::Press(b), at(0))]);
+        assert!(combos.tick(at(149), 50).is_empty());
+        assert_eq!(combos.tick(at(150), 50), [(Event::Press(a), at(100))]);
+
+        let mut combos = ButtonCombos::default();
+        assert!(combos.event(Event::Press(b), at(10), 50, mapped).is_empty());
+        assert_eq!(
+            combos.event(Event::Press(a), at(0), 50, mapped),
+            [(Event::Press(combo), at(0))],
+            "stamps 10 ms apart still combo when order is reversed"
+        );
+        assert_eq!(combos.event(up(a), at(0), 50, mapped), [(up(combo), at(0))]);
+
+        let south = control(gilrs::Button::South).unwrap();
+        let hold = with_press(south, Press::Hold);
+        let both = |_| (true, true);
+        let mut taps = Taps::default();
+        assert!(taps.event(&Event::Press(south), at(100), both).is_empty());
+        assert!(
+            taps.tick(at(0), 400, 300, |_| false).is_empty(),
+            "hold does not fire before the press"
+        );
+        assert_eq!(
+            taps.tick(at(500), 400, 300, |_| false),
+            [Event::Press(hold)]
+        );
+        assert_eq!(taps.event(&up(south), at(0), both), [up(hold)]);
+
+        let mut taps = Taps::default();
+        assert!(taps.event(&Event::Press(south), at(0), both).is_empty());
+        assert!(taps.event(&up(south), at(50), both).is_empty());
+        assert!(taps.tick(at(0), 400, 300, |_| false).is_empty());
+        // Same path as the session: tick other buttons at this press, then decide it.
+        let expired = taps.tick(at(400), 400, 300, |c| c != south);
+        assert_eq!(expired, [Event::Press(south), up(south)]);
+        assert!(
+            taps.event(&Event::Press(south), at(400), both).is_empty(),
+            "a press after the double-tap window is a new tap, not a double-tap"
+        );
+        assert!(taps.event(&up(south), at(450), both).is_empty());
+        assert_eq!(
+            taps.tick(at(750), 400, 300, |_| false),
+            [Event::Press(south), up(south)]
+        );
+
+        let mut taps = Taps::default();
+        assert!(taps.event(&Event::Press(south), at(100), both).is_empty());
+        assert!(taps.event(&up(south), at(0), both).is_empty());
+        assert_eq!(
+            taps.event(&Event::Press(south), at(20), both),
+            [Event::Press(with_press(south, Press::Double))],
+            "a reversed release stamp still allows a double-tap inside the window"
+        );
     }
 
     #[test]
