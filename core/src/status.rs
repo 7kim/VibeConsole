@@ -697,25 +697,107 @@ fn session_hook(state: AgentState) -> Result<()> {
     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return Ok(());
     }
-    let mut input = String::new();
-    std::io::Read::read_to_string(
-        &mut std::io::Read::take(std::io::stdin(), 1 << 20),
-        &mut input,
-    )?;
+    let kept = read_old_hook(std::io::stdin())?;
     let (pid, kind) = agent_process();
     let pane = std::env::var("ORCA_AGENT_PANE").ok();
-    session_report_at(&state_dir()?, &input, state, pid, kind, pane.as_deref())
+    let dir = state_dir().map_err(|e| format!("agent-status: finding the state folder: {e}"))?;
+    record_old_hook(&dir, kept, state, pid, kind, pane.as_deref())
 }
 
-/// `kind` is the agent program (`claude`, `codex`) or "" when unknown (v7 ticket 59).
-#[cfg(test)]
-fn session_report(dir: &Path, input: &str, state: AgentState, pid: u32, kind: &str) -> Result<()> {
-    session_report_at(dir, input, state, pid, kind, None)
+/// Old `agent-status - <state>` hooks still send the full hook JSON, including a PostToolUse
+/// body. Stream it up to `STREAM_LIMIT`, the same cap as `agent-event`, and keep only
+/// `session_id` and `cwd`. Empty stdin records nothing. Errors name their stage and never
+/// quote the input.
+fn read_old_hook(input: impl std::io::Read) -> Result<Kept> {
+    let reading = "agent-status: reading the hook input";
+    let mut taken = std::io::Read::take(input, STREAM_LIMIT + 1);
+    let mut buffered = std::io::BufReader::new(&mut taken);
+    if !skip_json_space(&mut buffered).map_err(|e| format!("{reading}: {e}"))? {
+        if taken.limit() == 0 {
+            return Err(format!("{reading}: over {} MiB", STREAM_LIMIT >> 20).into());
+        }
+        return Ok(Kept::default());
+    }
+    let mut de = serde_json::Deserializer::from_reader(&mut buffered);
+    let kept = serde::Deserializer::deserialize_any(&mut de, OldHookVisitor).and_then(|kept| {
+        de.end()?;
+        Ok(kept)
+    });
+    if taken.limit() == 0 {
+        return Err(format!("{reading}: over {} MiB", STREAM_LIMIT >> 20).into());
+    }
+    kept.map_err(|e| {
+        format!(
+            "{reading}: not valid JSON at line {} column {}",
+            e.line(),
+            e.column()
+        )
+        .into()
+    })
 }
 
-fn session_report_at(
+/// True when a non-whitespace byte remains; false at end of input.
+fn skip_json_space(input: &mut impl std::io::BufRead) -> std::io::Result<bool> {
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(false);
+        }
+        if let Some(i) = buf
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        {
+            input.consume(i);
+            return Ok(true);
+        }
+        let n = buf.len();
+        input.consume(n);
+    }
+}
+
+/// Like `KeptVisitor`, but any JSON value is accepted: a non-object keeps nothing, as the
+/// old hook path did when it parsed a `Value` and looked up `session_id` and `cwd`.
+struct OldHookVisitor;
+impl<'de> serde::de::Visitor<'de> for OldHookVisitor {
+    type Value = Kept;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("hook JSON")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(
+        self,
+        map: M,
+    ) -> std::result::Result<Kept, M::Error> {
+        KeptVisitor.visit_map(map)
+    }
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(
+        self,
+        seq: S,
+    ) -> std::result::Result<Kept, S::Error> {
+        KeptVisitor.visit_seq(seq)
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Kept, E> {
+        Ok(Kept::default())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Kept, E> {
+        Ok(Kept::default())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Kept, E> {
+        Ok(Kept::default())
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Kept, E> {
+        Ok(Kept::default())
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Kept, E> {
+        Ok(Kept::default())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Kept, E> {
+        Ok(Kept::default())
+    }
+}
+
+fn record_old_hook(
     dir: &Path,
-    input: &str,
+    kept: Kept,
     state: AgentState,
     pid: u32,
     kind: &str,
@@ -724,15 +806,11 @@ fn session_report_at(
     if !STATES.contains(&state) {
         return Err(unknown_state(state.as_str()).into());
     }
-    if input.trim().is_empty() {
-        return Ok(()); // no hook payload: nothing to attribute
-    }
-    let hook: serde_json::Value = serde_json::from_str(input)?;
-    let (Some(id), Some(cwd)) = (hook["session_id"].as_str(), hook["cwd"].as_str()) else {
+    let (Some(id), Some(cwd)) = (kept.session_id.as_deref(), kept.cwd.as_deref()) else {
         return Ok(()); // not a hook payload: nothing to attribute
     };
     if !valid_session_id(id) || cwd.contains(['\t', '\n']) {
-        return Err("invalid session_id or cwd in hook input".into());
+        return Err("agent-status: checking the hook input: invalid session_id or cwd".into());
     }
     let event = HookEvent {
         state,
@@ -741,6 +819,32 @@ fn session_report_at(
         starts_turn: false,
     };
     write_session(dir, &event, pid, kind, pane)
+        .map_err(|e| format!("agent-status: recording the state: {e}").into())
+}
+
+/// `kind` is the agent program (`claude`, `codex`) or "" when unknown (v7 ticket 59).
+#[cfg(test)]
+fn session_report(dir: &Path, input: &str, state: AgentState, pid: u32, kind: &str) -> Result<()> {
+    session_report_at(dir, input, state, pid, kind, None)
+}
+
+#[cfg(test)]
+fn session_report_at(
+    dir: &Path,
+    input: &str,
+    state: AgentState,
+    pid: u32,
+    kind: &str,
+    pane: Option<&str>,
+) -> Result<()> {
+    record_old_hook(
+        dir,
+        read_old_hook(input.as_bytes())?,
+        state,
+        pid,
+        kind,
+        pane,
+    )
 }
 
 /// Whether a session is Codex's own memory job, which nobody started: it runs in the `memories`
