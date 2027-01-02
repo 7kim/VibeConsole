@@ -341,9 +341,10 @@ fn show_waiting(waiting: &Path, pending: &Pending, agent: &str) {
 /// finished (completed), idle (interrupted, failed, or another status, noted naming its stage).
 /// A failed turn is marked for Live ([`turn_notes`]) until the next `turn/started`; every
 /// turn's token total (`thread/tokenUsage/updated`) and duration are kept as its last turn.
-/// Every turn's end clears `running`; `turn/started` keeps the turn's id (ticket 144: quit
-/// interrupts it). The connection closing (the server exited, or its messages broke) leaves
-/// the agent not-running and marks the session closed; nothing is written after that.
+/// Every turn's end clears `running`; `turn/started` sets `running` and keeps the turn's id
+/// (ticket 144: quit interrupts it). The connection closing (the server exited, or its
+/// messages broke) leaves the agent not-running and marks the session closed; nothing is
+/// written after that.
 fn turn_events(
     dir: PathBuf,
     agent: String,
@@ -425,6 +426,8 @@ fn turn_events(
                 tokens = None;
                 let id = message["params"]["turn"]["id"].as_str();
                 *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
+                // A late start after a timed-out turn/start still owns the agent until it ends.
+                shared.running.store(true, Ordering::SeqCst);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
                 let _ = std::fs::remove_file(cancelled_path(&dir, &agent));
                 AgentState::Thinking
@@ -490,18 +493,48 @@ fn turn_events(
     }
 }
 
+/// After a `turn/start` timeout, how long to wait for `turn/started` before treating the
+/// turn as never started. Codex returns the turn object at once and emits `turn/started`
+/// when it begins; a start that never comes must not refuse every later prompt.
+const STARTED_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether `turn/started` arrived, waiting up to `grace` for a late one.
+fn turn_began(shared: &Shared, grace: Duration) -> bool {
+    let since = Instant::now();
+    loop {
+        if shared
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            return true;
+        }
+        if shared.closed.load(Ordering::SeqCst) || since.elapsed() >= grace {
+            return shared
+                .turn
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Sends `text` as a `turn/start` on `thread` and waits for its reply; refused while a turn
 /// runs (nothing sent).
+#[allow(clippy::too_many_arguments)]
 fn turn(
     from: &Receiver<io::Result<String>>,
     to: &mut impl Write,
     id: i64,
     thread: &str,
-    running: &AtomicBool,
+    shared: &Shared,
     text: &str,
     limit: Duration,
+    grace: Duration,
 ) -> Result<()> {
-    if running.swap(true, Ordering::SeqCst) {
+    if shared.running.swap(true, Ordering::SeqCst) {
         return Err("turn/start: a turn is running; nothing was sent".into());
     }
     // A reply that came after its call gave up.
@@ -516,12 +549,17 @@ fn turn(
         &mut Tokens::default(),
         limit,
     );
-    // No reply in time: the turn may run anyway, so its turn/completed clears `running`.
+    // No reply in time: keep `running` only if the turn started; otherwise a later prompt
+    // would fail "a turn is running" until the server exits.
     if sent
         .as_ref()
-        .is_err_and(|e| !e.to_string().contains(": no reply in "))
+        .is_err_and(|e| e.to_string().contains(": no reply in "))
     {
-        running.store(false, Ordering::SeqCst);
+        if !turn_began(shared, grace) {
+            shared.running.store(false, Ordering::SeqCst);
+        }
+    } else if sent.is_err() {
+        shared.running.store(false, Ordering::SeqCst);
     }
     sent.map(drop)
 }
@@ -539,6 +577,9 @@ fn send_turn_in(sessions: &Sessions, agent: &str, text: &str) -> Result<()> {
         .ok_or_else(not_running)?;
     let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
     let session = held.as_mut().ok_or_else(not_running)?;
+    if !session.open() {
+        return Err(not_running().into());
+    }
     session.next_id += 1;
     let s = session;
     turn(
@@ -546,9 +587,10 @@ fn send_turn_in(sessions: &Sessions, agent: &str, text: &str) -> Result<()> {
         &mut s.to,
         s.next_id,
         &s.thread,
-        &s.shared.running,
+        &s.shared,
         text,
         LIMIT,
+        STARTED_GRACE,
     )
 }
 
@@ -1664,14 +1706,34 @@ mod tests {
         let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
         let (mut to, reply) =
             answers(r#"{"id":3,"result":{"turn":{"id":"u1","status":"inProgress"}}}"#);
-        turn(&reply, &mut to, 3, "t-9", running, "Fix the bug.", LIMIT).unwrap();
+        turn(
+            &reply,
+            &mut to,
+            3,
+            "t-9",
+            &shared,
+            "Fix the bug.",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
         let sent: Value = serde_json::from_slice(&to.0.lock().unwrap()).unwrap();
         assert_eq!(
             sent,
             json!({"id": 3, "method": "turn/start", "params": {"threadId": "t-9", "input": [{"type": "text", "text": "Fix the bug."}]}})
         );
         let mut second = Vec::new();
-        let refused = turn(&recorded(&[]), &mut second, 4, "t-9", running, "x", LIMIT).unwrap_err();
+        let refused = turn(
+            &recorded(&[]),
+            &mut second,
+            4,
+            "t-9",
+            &shared,
+            "x",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap_err();
         assert_eq!(
             refused.to_string(),
             "turn/start: a turn is running; nothing was sent"
@@ -1702,23 +1764,160 @@ mod tests {
         );
         events(notice("turn/started", "inProgress"));
         assert!(!failed_path(&dir, "cx").exists());
+        events(notice("turn/completed", "interrupted"));
+        assert!(!running.load(Ordering::SeqCst), "the next prompt may go");
 
         // The filter keeps an error's code, never its text; a stale reply is skipped.
         let error = kept(r#"{"id":5,"error":{"code":-32600,"message":"quoting the thread"}}"#);
         let (mut to, error) = answers(&error.unwrap().to_string());
         stale(&to, r#"{"id":4,"result":{}}"#);
-        let failed = turn(&error, &mut to, 5, "t-9", running, "x", LIMIT).unwrap_err();
+        let failed = turn(
+            &error,
+            &mut to,
+            5,
+            "t-9",
+            &shared,
+            "x",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap_err();
         assert_eq!(failed.to_string(), r#"turn/start: "codex error -32600""#);
         assert!(
             !running.load(Ordering::SeqCst),
             "a failed send doesn't block the next"
         );
-        // No reply in time: the turn may be running, so the next prompt is still refused.
+        // No reply in time and no turn/started: running is cleared after the grace.
         let (_open, silent) = std::sync::mpsc::channel();
         let quick = Duration::from_millis(30);
-        let failed = turn(&silent, &mut Vec::new(), 6, "t-9", running, "x", quick).unwrap_err();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            quick,
+            quick,
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        assert!(
+            !running.load(Ordering::SeqCst),
+            "a timed-out turn that never started doesn't block the next"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A turn/start that times out with no `turn/started` must not refuse every later prompt.
+    #[test]
+    fn a_timed_out_turn_start_without_started_lets_the_next_prompt_go() {
+        let shared = Arc::new(Shared::default());
+        let (_open, silent) = std::sync::mpsc::channel();
+        let quick = Duration::from_millis(30);
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            quick,
+            quick,
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        let (mut to, reply) = answers(r#"{"id":7,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            7,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .expect("turn/start: a timed-out turn that never started cannot refuse every later prompt");
+        let sent: Value = serde_json::from_slice(&to.0.lock().unwrap()).unwrap();
+        assert_eq!(sent["method"], "turn/start");
+        assert_eq!(sent["params"]["input"][0]["text"], "again");
+    }
+
+    /// A turn/start timeout after `turn/started` still refuses the next prompt until the turn ends.
+    #[test]
+    fn a_timed_out_turn_start_keeps_running_once_the_turn_started() {
+        let dir = folder("app-server-timeout-started");
+        let shared = Arc::new(Shared::default());
+        let running = &shared.running;
+        let started = shared.clone();
+        let started_dir = dir.clone();
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut events = turn_events(started_dir, "cx".into(), started);
+            events(
+                kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"u1","status":"inProgress"}}}"#)
+                    .unwrap(),
+            );
+        });
+        let (_open, silent) = std::sync::mpsc::channel();
+        let quick = Duration::from_millis(30);
+        let grace = Duration::from_millis(200);
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            quick,
+            grace,
+        )
+        .unwrap_err();
+        starter.join().unwrap();
         assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
         assert!(running.load(Ordering::SeqCst));
+        let mut second = Vec::new();
+        let refused = turn(
+            &recorded(&[]),
+            &mut second,
+            7,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "turn/start: a turn is running; nothing was sent"
+        );
+        assert!(second.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A prompt on a session whose connection closed fails at turn/start, so Ensure agent
+    /// restarts the server (ticket 150: a close frame while the process lives on).
+    #[test]
+    fn a_prompt_on_a_closed_session_fails_and_sends_nothing() {
+        let dir = folder("app-server-closed-send");
+        let sessions = Sessions::default();
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let (to, from) = answers(r#"{"id":5,"result":{}}"#);
+        let session = stand_in(&dir, child, from, None, &to);
+        let slot: Slot = Arc::new(Mutex::new(Some(session)));
+        sessions.lock().unwrap().insert("cc".into(), slot);
+        let failed = send_turn_in(&sessions, "cc", "x").unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: cc isn't running");
+        assert!(
+            to.0.lock().unwrap().is_empty(),
+            "turn/start: nothing was sent on a closed session"
+        );
+        let all = (sessions.into_inner().unwrap().into_iter())
+            .filter_map(|(agent, slot)| Some((agent, slot.lock().unwrap().take()?)))
+            .collect();
+        stop(all, Duration::ZERO);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1768,10 +1967,19 @@ mod tests {
             stream
         });
         let shared = Arc::new(Shared::default());
-        let running = &shared.running;
         let events = turn_events(dir.clone(), "cx".into(), shared.clone());
         let (mut to, from) = connect(&socket, LIMIT, events).unwrap();
-        turn(&from, &mut to, 7, "t-9", running, "go", LIMIT).unwrap();
+        turn(
+            &from,
+            &mut to,
+            7,
+            "t-9",
+            &shared,
+            "go",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
         let _stream = server.join().unwrap();
         let since = Instant::now();
         while state(&dir) != "finished" && since.elapsed() < Duration::from_secs(5) {
@@ -2327,6 +2535,8 @@ mod tests {
         let (to_b, from_b) = answers(r#"{"id":5,"result":{}}"#);
         let b = stand_in(&dir, sleep(), from_b, None, &to_b);
         for (agent, session) in [("ca", a), ("cb", b)] {
+            // stand_in marks the reader done; a prompt needs an open session.
+            session.shared.closed.store(false, Ordering::SeqCst);
             let slot: Slot = Arc::new(Mutex::new(Some(session)));
             sessions.lock().unwrap().insert(agent.into(), slot);
         }
