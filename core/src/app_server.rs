@@ -185,7 +185,17 @@ pub fn start_thread(
     let mut tokens = Tokens::default();
     // v7.9 ticket 148: Pause or clear ends any of these waits, naming its stage.
     let mut call = |method: &str, id, params, to: &mut _| {
-        codex_probe::call_or_cancel(from, to, id, method, params, &mut tokens, limit, cancelled)
+        codex_probe::call_or_cancel(
+            from,
+            to,
+            id,
+            method,
+            params,
+            &mut tokens,
+            limit,
+            cancelled,
+            &|_| {},
+        )
     };
     let client =
         json!({"clientInfo": {"name": "vibeconsole", "version": env!("CARGO_PKG_VERSION")}});
@@ -436,8 +446,13 @@ fn turn_events(
                 }
                 if turn.is_none()
                     && shared.running.load(Ordering::SeqCst)
-                    && id.as_ref().is_some_and(|id| prior_id(&shared, id))
+                    && id.as_ref().is_some_and(|id| {
+                        prior_id(&shared, id) || shared.prior_open.load(Ordering::SeqCst)
+                    })
                 {
+                    if let Some(id) = id.as_ref() {
+                        remember_prior(&shared, id);
+                    }
                     return;
                 }
                 native_completed = false;
@@ -472,6 +487,12 @@ fn turn_events(
                 crate::status::forget_in(&dir, &agent);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
                 let _ = std::fs::remove_file(last_turn_path(&dir, &agent));
+                shared.prior_open.store(false, Ordering::SeqCst);
+                shared
+                    .prior_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
                 shared.closed.store(true, Ordering::SeqCst);
                 return;
             }
@@ -503,9 +524,7 @@ fn turn_events(
                 shared.running.store(false, Ordering::SeqCst);
                 shared.began.store(false, Ordering::SeqCst);
                 shared.awaiting_reply.store(false, Ordering::SeqCst);
-                if let Some(id) = id {
-                    remember_prior(&shared, id);
-                }
+                shared.prior_open.store(false, Ordering::SeqCst);
                 *turn = None;
                 pending.clear();
                 let _ = std::fs::remove_file(&waiting);
@@ -578,8 +597,6 @@ fn started(shared: &Shared) -> bool {
             .is_some()
 }
 
-const PRIOR_IDS: usize = 32;
-
 fn prior_id(shared: &Shared, id: &str) -> bool {
     shared
         .prior_ids
@@ -594,13 +611,19 @@ fn remember_prior(shared: &Shared, id: &str) {
         .prior_ids
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if ids.iter().any(|seen| seen == id) {
-        return;
+    if !ids.iter().any(|seen| seen == id) {
+        ids.push(id.to_owned());
     }
-    if ids.len() == PRIOR_IDS {
-        ids.remove(0);
+}
+
+/// Record a turn id from a reply, including one the next prompt discards.
+fn remember_reply(shared: &Shared, message: &Value) {
+    if let Some(id) = message["result"]["turn"]["id"]
+        .as_str()
+        .filter(|id| valid_thread(id))
+    {
+        remember_prior(shared, id);
     }
-    ids.push(id.to_owned());
 }
 
 /// Apply a `turn/completed` that arrived before the caller processed the `turn/start` reply.
@@ -627,6 +650,7 @@ fn apply_held_completion(shared: &Shared) {
     }
     shared.running.store(false, Ordering::SeqCst);
     shared.began.store(false, Ordering::SeqCst);
+    shared.prior_open.store(false, Ordering::SeqCst);
     if let Some(id) = id {
         remember_prior(shared, id);
     }
@@ -702,10 +726,16 @@ fn turn(
             remember_prior(shared, &id);
         }
     }
-    // A reply that came after its call gave up.
-    while from.try_recv().is_ok() {}
+    // A reply that came after its call gave up. Keep its turn id before dropping it.
+    while let Ok(line) = from.try_recv() {
+        if let Ok(message) = line
+            && let Ok(message) = serde_json::from_str::<Value>(&message)
+        {
+            remember_reply(shared, &message);
+        }
+    }
     let params = json!({"threadId": thread, "input": [{"type": "text", "text": text}]});
-    let sent = codex_probe::call(
+    let sent = codex_probe::call_or_cancel(
         from,
         to,
         id,
@@ -713,11 +743,14 @@ fn turn(
         params,
         &mut Tokens::default(),
         limit,
+        &|| false,
+        &|message| remember_reply(shared, message),
     );
     if let Ok(reply) = &sent {
         if let Some(turn_id) = reply["turn"]["id"].as_str().filter(|id| valid_thread(id)) {
             remember_prior(shared, turn_id);
             *shared.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn_id.to_owned());
+            shared.prior_open.store(false, Ordering::SeqCst);
         } else {
             // Codex accepted the turn; a missing id must not leave the prompt waiting forever.
             shared.began.store(true, Ordering::SeqCst);
@@ -733,13 +766,15 @@ fn turn(
     {
         let began = turn_began(shared, grace);
         let turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        // Clear the reply wait under the same lock the reader holds, then apply a held end.
+        shared.awaiting_reply.store(false, Ordering::SeqCst);
         if !began && !shared.began.load(Ordering::SeqCst) && turn.is_none() {
             shared.running.store(false, Ordering::SeqCst);
+            shared.prior_open.store(true, Ordering::SeqCst);
         } else {
             drop(turn);
             apply_held_completion(shared);
         }
-        shared.awaiting_reply.store(false, Ordering::SeqCst);
     } else if sent.is_err() {
         shared.running.store(false, Ordering::SeqCst);
         shared.awaiting_reply.store(false, Ordering::SeqCst);
@@ -814,8 +849,10 @@ struct Shared {
     awaiting_reply: AtomicBool,
     /// The running turn's id, from `turn/started` or the `turn/start` reply.
     turn: Mutex<Option<String>>,
-    /// Turn ids that belonged to earlier prompts, so a late event cannot end the current one.
+    /// Every turn id seen on this session, so a late event cannot end the current prompt.
     prior_ids: Mutex<Vec<String>>,
+    /// The previous prompt timed out without a bound turn id; its late events may still arrive.
+    prior_open: AtomicBool,
     /// A `turn/completed` that arrived before the caller processed the `turn/start` reply.
     held_completion: Mutex<Option<Value>>,
     /// Where Live writes this agent's state, set when the reader starts.
@@ -2437,6 +2474,206 @@ mod tests {
             !shared.running.load(Ordering::SeqCst),
             "turn/completed: a completion before the id-less reply left the agent stuck running"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A late turn/start reply discarded by the next prompt must still record its turn id.
+    #[test]
+    fn a_late_reply_records_its_turn_id_before_the_next_prompt() {
+        let dir = folder("app-server-late-reply-id");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (tx, from) = std::sync::mpsc::channel();
+        let failed = turn(
+            &from,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        tx.send(Ok(
+            r#"{"id":6,"result":{"turn":{"id":"uA","status":"inProgress"}}}"#.to_owned(),
+        ))
+        .unwrap();
+        let reply = tx.clone();
+        let waiter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            reply
+                .send(Ok(r#"{"id":7,"result":{}}"#.to_owned()))
+                .unwrap();
+        });
+        turn(
+            &from,
+            &mut Vec::new(),
+            7,
+            "t-9",
+            &shared,
+            "again",
+            Duration::from_millis(500),
+            STARTED_GRACE,
+        )
+        .unwrap();
+        waiter.join().unwrap();
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uA","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: a late reply's turn id was discarded and its end cleared the next turn"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stale completion from a turn older than the remembered-id window must not clear an id-less turn.
+    #[test]
+    fn a_stale_completion_older_than_the_id_window_does_not_clear_an_id_less_turn() {
+        let dir = folder("app-server-id-window");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        for n in 0..40 {
+            let id = format!("t{n}");
+            let (mut to, reply) = answers(&format!(
+                r#"{{"id":{},"result":{{"turn":{{"id":"{id}","status":"inProgress"}}}}}}"#,
+                n + 3
+            ));
+            turn(
+                &reply,
+                &mut to,
+                n + 3,
+                "t-9",
+                &shared,
+                "go",
+                LIMIT,
+                STARTED_GRACE,
+            )
+            .unwrap();
+            events(
+                kept(&format!(
+                    r#"{{"method":"turn/started","params":{{"threadId":"t-9","turn":{{"id":"{id}","status":"inProgress"}}}}}}"#
+                ))
+                .unwrap(),
+            );
+            events(
+                kept(&format!(
+                    r#"{{"method":"turn/completed","params":{{"threadId":"t-9","turn":{{"id":"{id}","status":"completed"}}}}}}"#
+                ))
+                .unwrap(),
+            );
+        }
+        let (mut to, reply) = answers(r#"{"id":50,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            50,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"t0","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: an evicted old turn id cleared the current id-less turn"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A late turn/started with an unrecorded old id must not become the current id-less turn.
+    #[test]
+    fn a_late_start_with_an_unrecorded_old_id_does_not_bind_the_current_turn() {
+        let dir = folder("app-server-late-start-id");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (_open, silent) = std::sync::mpsc::channel();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        let (mut to, reply) = answers(r#"{"id":7,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            7,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"uOld","status":"inProgress"}}}"#)
+                .unwrap(),
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uNow","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            !shared.running.load(Ordering::SeqCst),
+            "turn/completed: a late old start bound the current turn and its own end was ignored"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// After a timed-out turn/start, a completion must still be able to clear running.
+    #[test]
+    fn a_completion_after_a_timed_out_reply_clears_running() {
+        let dir = folder("app-server-timeout-complete");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let started = shared.clone();
+        let started_dir = dir.clone();
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut events = turn_events(started_dir, "cx".into(), started);
+            events(
+                kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"u1","status":"inProgress"}}}"#)
+                    .unwrap(),
+            );
+        });
+        let (_open, silent) = std::sync::mpsc::channel();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        starter.join().unwrap();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            !shared.running.load(Ordering::SeqCst),
+            "turn/completed: a completion after the timed-out reply left the agent stuck running"
+        );
+        assert!(!shared.awaiting_reply.load(Ordering::SeqCst));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
