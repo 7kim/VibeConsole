@@ -433,7 +433,10 @@ fn turn_events(
                 }
                 native_completed = false;
                 tokens = None;
-                *turn = id;
+                // Keep the id from the turn/start reply when this start has none.
+                if id.is_some() {
+                    *turn = id;
+                }
                 shared.began.store(true, Ordering::SeqCst);
                 shared.awaiting_started.store(false, Ordering::SeqCst);
                 // A late start after a timed-out turn/start still owns the agent until it ends.
@@ -471,11 +474,30 @@ fn turn_events(
                 if turn.is_none() && shared.awaiting_started.load(Ordering::SeqCst) {
                     return;
                 }
+                if turn.is_none()
+                    && shared.running.load(Ordering::SeqCst)
+                    && id.is_some_and(|id| {
+                        shared
+                            .last_finished
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .as_deref()
+                            == Some(id)
+                    })
+                {
+                    return;
+                }
                 hook_state = AgentState::Idle;
                 native_completed = true;
                 shared.running.store(false, Ordering::SeqCst);
                 shared.began.store(false, Ordering::SeqCst);
                 shared.awaiting_started.store(false, Ordering::SeqCst);
+                if let Some(id) = id {
+                    *shared
+                        .last_finished
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(id.to_owned());
+                }
                 *turn = None;
                 pending.clear();
                 let _ = std::fs::remove_file(&waiting);
@@ -578,10 +600,14 @@ fn turn(
         &mut Tokens::default(),
         limit,
     );
-    if let Ok(reply) = &sent
-        && let Some(turn_id) = reply["turn"]["id"].as_str().filter(|id| valid_thread(id))
-    {
-        *shared.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn_id.to_owned());
+    if let Ok(reply) = &sent {
+        if let Some(turn_id) = reply["turn"]["id"].as_str().filter(|id| valid_thread(id)) {
+            *shared.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn_id.to_owned());
+        } else {
+            // Codex accepted the turn; a missing id must not leave the prompt waiting forever.
+            shared.began.store(true, Ordering::SeqCst);
+            shared.awaiting_started.store(false, Ordering::SeqCst);
+        }
     }
     // No reply in time: keep `running` only if the turn started; otherwise a later prompt
     // would fail "a turn is running" until the server exits.
@@ -665,6 +691,8 @@ struct Shared {
     awaiting_started: AtomicBool,
     /// The running turn's id, from `turn/started` or the `turn/start` reply.
     turn: Mutex<Option<String>>,
+    /// The last turn id that completed, so a late end cannot clear a later turn with no id.
+    last_finished: Mutex<Option<String>>,
     /// Ticket 145: the server request left open for Codex's terminal: its id and method.
     pending: Mutex<Pending>,
     /// The reader ended (the server exited or the connection broke); nothing more is written.
@@ -2104,6 +2132,84 @@ mod tests {
             shared.running.load(Ordering::SeqCst),
             "turn/started: a start with no valid id still keeps the turn running"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A `turn/started` with no valid id must keep the id from the `turn/start` reply, so an
+    /// old turn's completion cannot clear the current turn.
+    #[test]
+    fn a_started_turn_without_an_id_keeps_the_reply_id() {
+        let dir = folder("app-server-keep-reply-id");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (mut to, reply) =
+            answers(r#"{"id":3,"result":{"turn":{"id":"u2","status":"inProgress"}}}"#);
+        turn(
+            &reply,
+            &mut to,
+            3,
+            "t-9",
+            &shared,
+            "go",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"status":"inProgress"}}}"#)
+                .unwrap(),
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: an old turn cleared running after a start with no id"
+        );
+        assert_eq!(shared.turn.lock().unwrap().as_deref(), Some("u2"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A successful `turn/start` reply with no turn id must still let that turn's completion
+    /// clear `running`, even when `turn/started` never arrives.
+    #[test]
+    fn a_reply_without_a_turn_id_still_ends_on_completion() {
+        let dir = folder("app-server-reply-no-id");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (mut to, reply) = answers(r#"{"id":3,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            3,
+            "t-9",
+            &shared,
+            "go",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            !shared.running.load(Ordering::SeqCst),
+            "turn/completed: a reply with no turn id left the agent stuck running"
+        );
+        let (mut next, reply) = answers(r#"{"id":4,"result":{}}"#);
+        turn(
+            &reply,
+            &mut next,
+            4,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .expect("turn/start: a reply with no turn id cannot refuse the next prompt");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
