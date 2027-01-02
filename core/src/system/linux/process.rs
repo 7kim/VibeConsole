@@ -70,6 +70,11 @@ pub fn terminal_leader(pid: u32) -> Option<u32> {
 pub fn started(pid: u32) -> Option<u64> {
     stat(pid)?.1.get(19)?.parse().ok()
 }
+/// Whether `pid` still has start time `started`. None: no start was recorded (older session
+/// files), so this does not ask whether the id is in use.
+pub fn same_start(pid: u32, started: Option<u64>) -> bool {
+    started.is_none_or(|at| self::started(pid) == Some(at))
+}
 /// What a process was started with, as `NAME=value` bytes; empty when it can't be read.
 pub fn environment(pid: u32) -> Vec<Vec<u8>> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
