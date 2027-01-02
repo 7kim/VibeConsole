@@ -4,7 +4,7 @@
 use crate::mappings::{Context, Mapping};
 pub use crate::system::xbox::*;
 use crate::{Control, Event, ReleaseType};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Every mappable button, in id order. gilrs calls the bumpers `LeftTrigger`/`RightTrigger`
 /// and the triggers `LeftTrigger2`/`RightTrigger2`; `Mode` is the Xbox button.
@@ -2006,14 +2006,25 @@ pub fn pointer_step(
     step
 }
 
-/// ponytail: one held-button set for every controller; two pads pressing the same button
-/// count as one. Key events by gamepad id if two-controller setups matter.
+/// Two pads pressing the same button still count as one in [`Pad::down`]; each pad keeps
+/// its own held set and analog values so unplugging one leaves the other as it was.
+/// Share is keyed separately: it is read from its own evdev device, not a gilrs id.
+const SHARE_PAD: usize = usize::MAX;
+
+/// One controller's buttons and sticks since the last full transition.
+#[derive(Clone, Debug, Default)]
+struct HeldPad {
+    down: HashSet<Control>,
+    analog: Analog,
+}
 /// One input `poll` reads: a motion or a button, with its kernel stamp and the controller's
 /// name.
 pub(crate) struct Input {
     pub(crate) raw: Raw,
     pub(crate) time: std::time::SystemTime,
     pub(crate) name: String,
+    /// gilrs [`gilrs::GamepadId`] as `usize`; a stand-in uses the pad index it was given.
+    pub(crate) id: usize,
     /// A stand-in report already queued when [`Pad::drop_queued`] ran.
     pub(crate) dropped: bool,
 }
@@ -2136,8 +2147,12 @@ pub struct Pad {
     share: ShareKeys,
     share_read: std::collections::VecDeque<Input>,
     share_look: ShareLook,
-    /// Buttons whose press was seen since the last transition.
+    /// Buttons whose press was seen since the last transition (union of every live pad).
     pub down: HashSet<Control>,
+    /// Per gilrs id (and [`SHARE_PAD`]): held buttons and analog values.
+    held: HashMap<usize, HeldPad>,
+    /// Controllers still connected. A stand-in starts with pad 0.
+    live: HashSet<usize>,
     /// Counts fresh presses, including a trigger crossing its fire point before its
     /// normal/hard action has been decided.
     pub press_serial: u64,
@@ -2145,6 +2160,10 @@ pub struct Pad {
     pub tuning: crate::mappings::Tuning,
     hard_triggers: [bool; 2],
     pulls: [TriggerPull; 2],
+    /// Which pad started the pull on LT/RT. Shared pull state; a leaving pad cancels only its own.
+    pull_from: [Option<usize>; 2],
+    /// Which pad began the gesture stroke on each stick.
+    gesture_from: [Option<usize>; 2],
     trigger_transition: std::time::Instant,
     /// v9 ticket 128: a press reported up to here is dropped when read ([`Pad::drop_queued`]).
     dropped_until: Option<std::time::Instant>,
@@ -2183,6 +2202,7 @@ impl Pad {
         // An emulated run's sandbox still sees /run: it never reaches the real driver.
         pad.driver_run_dir = crate::emulated().is_none().then(|| DRIVER_RUN.into());
         pad.share = pad.gilrs.as_ref().map(ShareKeys::open).unwrap_or_default();
+        pad.seed_live();
         Ok(pad)
     }
     fn with(gilrs: Option<gilrs::Gilrs>) -> Self {
@@ -2200,11 +2220,15 @@ impl Pad {
             share_read: Default::default(),
             share_look: ShareLook::opened(std::time::Instant::now()),
             down: HashSet::new(),
+            held: HashMap::new(),
+            live: HashSet::new(),
             press_serial: 0,
             analog: Analog::default(),
             tuning: crate::mappings::Tuning::default(),
             hard_triggers: [false; 2],
             pulls: Default::default(),
+            pull_from: [None; 2],
+            gesture_from: [None; 2],
             trigger_transition: std::time::Instant::now(),
             dropped_until: None,
             stale_layer: None,
@@ -2225,6 +2249,8 @@ impl Pad {
     pub fn stand_in() -> Self {
         let mut pad = Self::with(None);
         pad.queued = Some(Default::default());
+        pad.live.insert(0);
+        pad.held.insert(0, HeldPad::default());
         pad
     }
     /// The stand-in's `button` (an Xbox button control; not LT or RT, which are pulls) goes
@@ -2279,13 +2305,68 @@ impl Pad {
     }
     #[cfg(any(test, feature = "fakes"))]
     fn stand_in_push(&mut self, raw: Raw) {
+        self.stand_in_push_on(0, raw);
+    }
+    /// Queue `raw` as coming from stand-in pad `id` (0 is the one [`Pad::stand_in`] starts with).
+    #[cfg(any(test, feature = "fakes"))]
+    fn stand_in_push_on(&mut self, id: usize, raw: Raw) {
         let input = Input {
             raw,
             time: self.time.wall(),
             name: STAND_IN_NAME.into(),
+            id,
             dropped: false,
         };
         self.queued.as_mut().expect("a stand-in").push_back(input);
+    }
+    /// Stand-in pad `id` disconnects (`false`) or connects (`true`).
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_link_on(&mut self, id: usize, connected: bool) {
+        let kind = if connected {
+            Kind::Connected
+        } else {
+            Kind::Disconnected
+        };
+        self.stand_in_push_on(id, Raw::Kind(kind));
+    }
+    /// Stand-in pad `id`'s `button` goes down or up.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_button_on(&mut self, id: usize, button: Control, down: bool) {
+        if button.id == SHARE {
+            return self.stand_in_push_on(id, Raw::Kind(Kind::Share(down)));
+        }
+        let (button, _) = BUTTONS[usize::from(button.id)];
+        assert!(
+            !matches!(
+                button,
+                gilrs::Button::LeftTrigger2 | gilrs::Button::RightTrigger2
+            ),
+            "a trigger is a pull"
+        );
+        let kind = if down {
+            Kind::Pressed(button)
+        } else {
+            Kind::Released(button)
+        };
+        self.stand_in_push_on(id, Raw::Kind(kind));
+    }
+    /// Stand-in pad `id`'s stick (`side` 0 left, 1 right) moves to `x`, `y`.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_stick_on(&mut self, id: usize, side: usize, x: f32, y: f32) {
+        use gilrs::Axis::*;
+        let [ax, ay] = [[LeftStickX, LeftStickY], [RightStickX, RightStickY]][side];
+        self.stand_in_push_on(id, Raw::Motion(Motion::Axis(ax, x)));
+        self.stand_in_push_on(id, Raw::Motion(Motion::Axis(ay, y)));
+    }
+    /// Stand-in pad `id`'s trigger (`LT` or `RT`) moves to `value` (0.0 to 1.0).
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_trigger_on(&mut self, id: usize, right: bool, value: f32) {
+        let button = if right {
+            gilrs::Button::RightTrigger2
+        } else {
+            gilrs::Button::LeftTrigger2
+        };
+        self.stand_in_push_on(id, Raw::Motion(Motion::Trigger(button, value)));
     }
     /// The stand-in's newest report gets a stamp `by` older than now, as a report read late or
     /// one the kernel stamped wrong (`Pad::nothing_waited`).
@@ -2327,6 +2408,8 @@ impl Pad {
         self.trigger_transition = self.time.now();
         self.pulls.iter_mut().for_each(TriggerPull::cancel);
         self.gestures.cancel();
+        self.pull_from = [None; 2];
+        self.gesture_from = [None; 2];
         self.pending = Vec::new().into_iter();
     }
     /// A transition that changes what a press does: presses still unread fire nothing, as a
@@ -2483,6 +2566,7 @@ impl Pad {
                 raw,
                 time: event.time,
                 name: pad.os_name().to_owned(),
+                id: event.id.into(),
                 dropped: false,
             });
         }
@@ -2491,6 +2575,163 @@ impl Pad {
     /// How long ago the controller was opened.
     fn open_for(&self) -> std::time::Duration {
         self.time.now().saturating_duration_since(self.opened)
+    }
+
+    /// Controllers already plugged when gilrs opened send no Connected event.
+    fn seed_live(&mut self) {
+        let Some(gilrs) = &self.gilrs else {
+            return;
+        };
+        let ids: Vec<usize> = gilrs
+            .gamepads()
+            .filter(|(_, pad)| crate::ours(pad.os_name()))
+            .map(|(id, _)| id.into())
+            .collect();
+        for id in ids {
+            self.live.insert(id);
+            self.held.entry(id).or_default();
+        }
+    }
+
+    fn pad_held(&mut self, id: usize) -> &mut HeldPad {
+        self.held.entry(id).or_default()
+    }
+
+    /// Combined [`Pad::down`] and stick/trigger values from every live pad, plus Share.
+    fn rebuild_combined(&mut self) {
+        let wait = self.analog.wait;
+        let gestures = self.analog.gestures;
+        let mut down = HashSet::new();
+        let mut analog = Analog {
+            wait,
+            gestures,
+            ..Analog::default()
+        };
+        let farther = |a: (f32, f32), b: (f32, f32)| {
+            if b.0.hypot(b.1) > a.0.hypot(a.1) {
+                b
+            } else {
+                a
+            }
+        };
+        for id in &self.live {
+            let Some(held) = self.held.get(id) else {
+                continue;
+            };
+            down.extend(held.down.iter().copied());
+            analog.left = farther(analog.left, held.analog.left);
+            analog.right = farther(analog.right, held.analog.right);
+            analog.lt = analog.lt.max(held.analog.lt);
+            analog.rt = analog.rt.max(held.analog.rt);
+            analog.trigger_peak[0] = analog.trigger_peak[0].max(held.analog.trigger_peak[0]);
+            analog.trigger_peak[1] = analog.trigger_peak[1].max(held.analog.trigger_peak[1]);
+        }
+        if let Some(share) = self.held.get(&SHARE_PAD) {
+            down.extend(share.down.iter().copied());
+        }
+        self.down = down;
+        self.analog = analog;
+    }
+
+    fn mirror_analog(&mut self, id: usize, motion: Motion) {
+        let tuning = self.tuning.clone();
+        let wait = self.analog.wait;
+        let gestures = self.analog.gestures;
+        let held = self.pad_held(id);
+        held.analog.wait = wait;
+        held.analog.gestures = gestures;
+        let _ = analog(&mut held.down, &mut held.analog, motion, &tuning);
+    }
+
+    fn mirror_kind(&mut self, id: usize, kind: Kind, name: &str) {
+        let held = self.pad_held(id);
+        let _ = change(&mut held.down, kind, name);
+    }
+
+    /// Drop `id`. True when no controller remains.
+    fn forget_pad(&mut self, id: usize) -> bool {
+        self.live.remove(&id);
+        self.held.remove(&id);
+        #[cfg(any(test, feature = "fakes"))]
+        let none_left = if self.queued.is_some() {
+            self.live.is_empty()
+        } else {
+            self.gilrs
+                .as_ref()
+                .is_none_or(|gilrs| !gilrs.gamepads().any(|(_, pad)| crate::ours(pad.os_name())))
+        };
+        #[cfg(not(any(test, feature = "fakes")))]
+        let none_left = self
+            .gilrs
+            .as_ref()
+            .is_none_or(|gilrs| !gilrs.gamepads().any(|(_, pad)| crate::ours(pad.os_name())));
+        none_left
+    }
+
+    /// Releases for controls no remaining pad holds, then [`Change::Disconnected`].
+    fn disconnected(&mut self, id: usize, name: &str) -> Vec<Change> {
+        let before = self.down.clone();
+        let last = self.forget_pad(id);
+        self.playing.retain(|p| p.node.exists()); // the others play on
+        if last {
+            self.held.remove(&SHARE_PAD);
+            self.down.clear();
+            self.analog.lt = 0.0;
+            self.analog.rt = 0.0;
+            self.analog.trigger_peak = [0.0; 2];
+            self.analog.left = (0.0, 0.0);
+            self.analog.right = (0.0, 0.0);
+            self.cancel_pulls_and_gestures();
+            return vec![Change::Disconnected(name.to_owned())];
+        }
+        self.rebuild_combined();
+        self.drop_leaving_pulls_and_gestures(id);
+        // Disconnected first: a layer-button Release is a transition that clears pending,
+        // which would drop the disconnect if it came after.
+        let mut changes = vec![Change::Disconnected(name.to_owned())];
+        changes.extend(
+            before
+                .difference(&self.down)
+                .copied()
+                .map(|control| Change::Event(Event::Release(control, ReleaseType::ButtonUp))),
+        );
+        changes
+    }
+
+    /// Pulls and gesture strokes are shared. Cancel those the leaving pad started, unless a
+    /// remaining pad still holds that trigger or is still pushing that stick.
+    fn drop_leaving_pulls_and_gestures(&mut self, id: usize) {
+        let dead = f32::from(self.tuning.dead_zone);
+        for side in 0..2 {
+            let trigger = Control::button(6 + side as u8);
+            if self.pull_from[side] == Some(id) {
+                if self.down.contains(&trigger) {
+                    self.pull_from[side] = self.live.iter().copied().find(|pad| {
+                        self.held
+                            .get(pad)
+                            .is_some_and(|held| held.down.contains(&trigger))
+                    });
+                } else {
+                    self.pulls[side].cancel();
+                    self.pull_from[side] = None;
+                }
+            }
+            let stick = [self.analog.left, self.analog.right][side];
+            let remaining_push = stick.0.hypot(stick.1) * 100.0 > dead;
+            if self.gesture_from[side] == Some(id) {
+                if remaining_push {
+                    self.gesture_from[side] = self.live.iter().copied().find(|pad| {
+                        self.held.get(pad).is_some_and(|held| {
+                            let s = [held.analog.left, held.analog.right][side];
+                            s.0.hypot(s.1) * 100.0 > dead
+                        })
+                    });
+                } else {
+                    self.gestures.forget(side);
+                    self.gesture_from[side] = None;
+                }
+            }
+        }
     }
 
     fn poll_changes(&mut self, selecting_program: bool) -> Vec<Change> {
@@ -2523,9 +2764,20 @@ impl Pad {
                 crate::replay::xbox(control, value, read.saturating_duration_since(at));
             }
             let old = event.dropped || self.dropped_until.is_some_and(|until| reported <= until);
+            if event.id != SHARE_PAD
+                && !self.live.contains(&event.id)
+                && !matches!(event.raw, Raw::Kind(Kind::Connected))
+            {
+                continue; // a report from a pad that already left
+            }
+            if matches!(event.raw, Raw::Kind(Kind::Connected)) {
+                self.live.insert(event.id);
+                self.held.entry(event.id).or_default();
+            }
             let kind = match event.raw {
                 Raw::Kind(kind) => kind,
                 Raw::Motion(motion) => {
+                    self.mirror_analog(event.id, motion);
                     let mut physical =
                         analog(&mut self.down, &mut self.analog, motion, &self.tuning);
                     if old && matches!(motion, Motion::Axis(..)) {
@@ -2546,9 +2798,12 @@ impl Pad {
                             // Always lets go, whatever its time: after a transition the pull is
                             // idle and this sends nothing.
                             changes.extend(self.pulls[side].release(control));
+                            self.pull_from[side] = None;
                         } else if reported > self.trigger_transition {
                             // Use report time so a full pull buffered in one poll keeps its timing.
                             let hard = self.hard_triggers[side] && !selecting_program;
+                            let started =
+                                matches!(physical.first(), Some(Change::Event(Event::Press(_))));
                             let pull = &mut self.pulls[side];
                             changes.extend(match physical.first() {
                                 Some(Change::Event(Event::Press(_))) => pull.start(
@@ -2559,6 +2814,9 @@ impl Pad {
                                 ),
                                 _ => pull.update(control, value, reported),
                             });
+                            if started {
+                                self.pull_from[side] = Some(event.id);
+                            }
                         }
                         // Older reports still update travel and the release latch above.
                         continue;
@@ -2578,6 +2836,7 @@ impl Pad {
                     }
                     let stick = [self.analog.left, self.analog.right][side];
                     let now = self.open_for().as_millis() as u64;
+                    self.gesture_from[side] = Some(event.id);
                     let made =
                         (self.gestures).motion(side, stick, &self.tuning, &mut self.down, now);
                     if old {
@@ -2589,29 +2848,37 @@ impl Pad {
                 }
             };
             let before = changes.len();
-            let made = change(&mut self.down, kind, &event.name);
-            if let Some(Change::Event(Event::Press(control))) = made
-                && old
-                && !selecting_program
-                && !self.is_layer_key(control)
-            {
-                // Still a press: LB held around it isn't a tap.
-                self.press_serial = self.press_serial.wrapping_add(1);
-                self.down.remove(&control); // forgotten, as `drain` does: its release is unmatched
-                continue;
-            }
-            if let Some(Change::Event(Event::Press(control))) = made
-                && self.is_layer_key(control)
-            {
-                self.stale_layer = old.then_some(control);
-            }
-            changes.extend(made);
             if matches!(kind, Kind::Disconnected) {
-                self.playing.retain(|p| p.node.exists()); // the others play on
-                self.analog.lt = 0.0;
-                self.analog.rt = 0.0;
-                self.analog.trigger_peak = [0.0; 2];
-                self.cancel_pulls_and_gestures();
+                changes.extend(self.disconnected(event.id, &event.name));
+            } else {
+                let slot = if matches!(kind, Kind::Share(_)) {
+                    SHARE_PAD
+                } else {
+                    event.id
+                };
+                if !matches!(kind, Kind::Connected) {
+                    self.mirror_kind(slot, kind, &event.name);
+                }
+                let made = change(&mut self.down, kind, &event.name);
+                if let Some(Change::Event(Event::Press(control))) = made
+                    && old
+                    && !selecting_program
+                    && !self.is_layer_key(control)
+                {
+                    // Still a press: LB held around it isn't a tap.
+                    self.press_serial = self.press_serial.wrapping_add(1);
+                    self.down.remove(&control); // forgotten, as `drain` does: its release is unmatched
+                    if let Some(held) = self.held.get_mut(&slot) {
+                        held.down.remove(&control);
+                    }
+                    continue;
+                }
+                if let Some(Change::Event(Event::Press(control))) = made
+                    && self.is_layer_key(control)
+                {
+                    self.stale_layer = old.then_some(control);
+                }
+                changes.extend(made);
             }
             for made in &changes[before..] {
                 if matches!(made, Change::Event(Event::Press(_))) {
@@ -2644,13 +2911,34 @@ impl Pad {
     pub fn drain(&mut self) {
         self.cancel_pulls_and_gestures();
         while let Some(input) = self.next_input() {
+            match input.raw {
+                // Drain drops presses, but a reconnect still has to mark the pad live
+                // or every later report from it is ignored.
+                Raw::Kind(Kind::Connected) => {
+                    self.live.insert(input.id);
+                    self.held.entry(input.id).or_default();
+                    continue;
+                }
+                Raw::Kind(Kind::Disconnected) => {
+                    let _ = self.forget_pad(input.id);
+                    continue;
+                }
+                _ => {}
+            }
+            if input.id != SHARE_PAD && !self.live.contains(&input.id) {
+                continue;
+            }
             if let Raw::Motion(motion @ Motion::Trigger(..)) = input.raw {
                 analog(&mut self.down, &mut self.analog, motion, &self.tuning);
+                self.mirror_analog(input.id, motion);
             }
         }
         self.dropped_until = None; // nothing is left unread
         self.button_reported_at.clear();
         keep_held_analog(&mut self.down);
+        for held in self.held.values_mut() {
+            keep_held_analog(&mut held.down);
+        }
     }
     /// One short rumble on every controller that supports it, when Tuning has it on.
     /// Rumble is hardware feedback: it plays only while VibeConsole owns the controller.
@@ -2795,7 +3083,7 @@ impl Pad {
     pub fn connected(&self) -> Vec<String> {
         #[cfg(any(test, feature = "fakes"))]
         if self.queued.is_some() {
-            return vec![STAND_IN_NAME.into()];
+            return self.live.iter().map(|_| STAND_IN_NAME.into()).collect();
         }
         self.gilrs
             .iter()
@@ -2808,7 +3096,7 @@ impl Pad {
     pub fn first_os_name(&self) -> Option<String> {
         #[cfg(any(test, feature = "fakes"))]
         if self.queued.is_some() {
-            return Some(STAND_IN_NAME.into());
+            return (!self.live.is_empty()).then(|| STAND_IN_NAME.into());
         }
         self.gilrs
             .iter()
@@ -3527,6 +3815,194 @@ mod tests {
         assert_eq!(
             change(&mut down, Kind::Pressed(gilrs::Button::C), "pad"),
             None
+        );
+    }
+
+    /// Unplug or a Bluetooth drop sends no axis-zero reports: the mouse stick must still
+    /// rest, or the pointer keeps moving from the last push.
+    #[test]
+    fn a_disconnect_zeros_the_sticks_so_the_pointer_stops() {
+        let mut pad = Pad::stand_in();
+        pad.tuning.mouse = crate::mappings::MouseStick::Left;
+        pad.stand_in_stick(0, 1.0, 0.0);
+        while pad.poll(false).is_some() {}
+        assert_eq!(pad.analog.left, (1.0, 0.0));
+        pad.stand_in_link(false);
+        while pad.poll(false).is_some() {}
+        assert_eq!(
+            pad.analog.left,
+            (0.0, 0.0),
+            "stale left stick after disconnect"
+        );
+        assert_eq!(pad.analog.right, (0.0, 0.0));
+        assert!(pad.connected().is_empty());
+    }
+
+    /// Two controllers: unplugging one must not forget the other's held trigger, stick or
+    /// button, or a jitter report fires them again.
+    #[test]
+    fn unplugging_one_controller_keeps_the_other_held() {
+        let mut pad = Pad::stand_in();
+        let a = Control::button(0);
+        let rt = Control::button(7);
+        pad.stand_in_link_on(1, true);
+        pad.stand_in_button_on(1, a, true);
+        pad.stand_in_trigger_on(1, true, 0.9);
+        pad.stand_in_stick_on(1, 0, 1.0, 0.0);
+        while pad.poll(false).is_some() {}
+        assert!(pad.down.contains(&a) && pad.down.contains(&rt));
+        assert_eq!(pad.analog.left, (1.0, 0.0));
+        pad.stand_in_link_on(0, false);
+        let mut after = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            after.push(change);
+        }
+        assert!(
+            pad.down.contains(&a),
+            "remaining pad still holds A: {:?}",
+            pad.down
+        );
+        assert!(
+            pad.down.contains(&rt),
+            "remaining pad still holds RT: {:?}",
+            pad.down
+        );
+        assert_eq!(pad.analog.left, (1.0, 0.0), "remaining pad's stick");
+        assert!(
+            (pad.analog.rt - 0.9).abs() < 0.01,
+            "remaining pad's trigger {}",
+            pad.analog.rt
+        );
+        pad.stand_in_trigger_on(1, true, 0.92);
+        pad.stand_in_stick_on(1, 0, 1.0, 0.0);
+        let mut jitter = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            jitter.push(change);
+        }
+        assert!(
+            jitter.iter().all(|c| !matches!(
+                c,
+                Change::Event(Event::Press(_)) | Change::TriggerAction(Event::Press(_))
+            )),
+            "held trigger or stick re-fired: {jitter:?}"
+        );
+        assert!(
+            after.iter().any(|c| matches!(c, Change::Disconnected(_))),
+            "{after:?}"
+        );
+    }
+
+    /// Review repro: a pending hard-trigger pull on the leaving pad must not fire later.
+    #[test]
+    fn a_pending_pull_on_the_leaving_pad_fires_nothing_later() {
+        let mut pad = Pad::stand_in();
+        pad.time = Clock::stopped();
+        let clock = pad.time.clone();
+        pad.tuning.hard_point = Some(90);
+        pad.hard_triggers = [true; 2];
+        pad.stand_in_link_on(1, true);
+        while pad.poll(false).is_some() {}
+        pad.stand_in_trigger_on(0, true, 0.5);
+        let mut started = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            started.push(change);
+        }
+        pad.stand_in_link_on(0, false);
+        while pad.poll(false).is_some() {}
+        clock.advance(std::time::Duration::from_millis(200));
+        let mut later = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            later.push(change);
+        }
+        assert!(
+            later.is_empty(),
+            "pending pull fired after the pad left: started {started:?} later {later:?}"
+        );
+    }
+
+    /// Same shared state as pulls: a hold gesture begun on the leaving pad must not fire later.
+    #[test]
+    fn a_gesture_begun_on_the_leaving_pad_fires_nothing_later() {
+        let mut pad = Pad::stand_in();
+        pad.time = Clock::stopped();
+        let clock = pad.time.clone();
+        pad.tuning.sticks[0] = crate::mappings::StickMode::sectors();
+        let hold = Gesture::Hold(0).control(0);
+        let mut mapping = Mapping::new(hold, "F9", "tap").unwrap();
+        mapping.context = crate::mappings::Context::xbox(1, 1);
+        pad.set_gestures(&[mapping]);
+        pad.stand_in_link_on(1, true);
+        while pad.poll(false).is_some() {}
+        pad.stand_in_stick_on(0, 0, 1.0, 0.0);
+        while pad.poll(false).is_some() {}
+        pad.stand_in_link_on(0, false);
+        while pad.poll(false).is_some() {}
+        clock.advance(std::time::Duration::from_millis(800));
+        let mut later = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            later.push(change);
+        }
+        assert!(
+            later.is_empty(),
+            "gesture fired after the pad left: {later:?}"
+        );
+    }
+
+    /// Two pads holding the same button: unplugging one leaves the button held.
+    #[test]
+    fn a_button_held_on_both_pads_stays_held_when_one_leaves() {
+        let mut pad = Pad::stand_in();
+        let a = Control::button(0);
+        pad.stand_in_link_on(1, true);
+        pad.stand_in_button_on(0, a, true);
+        pad.stand_in_button_on(1, a, true);
+        while pad.poll(false).is_some() {}
+        assert!(pad.down.contains(&a));
+        pad.stand_in_link_on(0, false);
+        let mut after = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            after.push(change);
+        }
+        assert!(
+            pad.down.contains(&a),
+            "remaining pad still holds A: {:?}",
+            pad.down
+        );
+        assert!(
+            after.iter().all(|c| !matches!(
+                c,
+                Change::Event(Event::Release(control, _)) if *control == a
+            )),
+            "A released while the other pad still holds it: {after:?}"
+        );
+    }
+
+    /// A layer button held only on the leaving pad is released with that pad.
+    #[test]
+    fn a_layer_button_held_only_on_the_leaving_pad_is_released() {
+        let mut pad = Pad::stand_in();
+        let lb = Control::button(4);
+        assert!(pad.is_layer_key(lb));
+        pad.stand_in_link_on(1, true);
+        pad.stand_in_button_on(0, lb, true);
+        while pad.poll(false).is_some() {}
+        assert!(pad.down.contains(&lb));
+        pad.stand_in_link_on(0, false);
+        let mut after = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            after.push(change);
+        }
+        assert!(
+            !pad.down.contains(&lb),
+            "leaving pad's LB still down: {:?}",
+            pad.down
+        );
+        assert!(
+            after.iter().any(|c| matches!(
+                c,
+                Change::Event(Event::Release(control, _)) if *control == lb
+            )),
+            "LB was not released: {after:?}"
         );
     }
 

@@ -1304,6 +1304,7 @@ impl ShareKeys {
                                     raw: Raw::Kind(Kind::Share(down)),
                                     time: e.timestamp(),
                                     name: name.clone(),
+                                    id: usize::MAX, // Share is its own evdev device, not a gilrs id
                                     dropped: false,
                                 }
                             }),
@@ -1363,6 +1364,7 @@ fn share_release(name: String) -> Input {
         raw: Raw::Kind(Kind::Share(false)),
         time: std::time::SystemTime::now(),
         name,
+        id: usize::MAX, // Share is its own evdev device, not a gilrs id
         dropped: false,
     }
 }

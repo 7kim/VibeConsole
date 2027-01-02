@@ -29,6 +29,7 @@ mod skill_pad;
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
 mod chat_apps;
+mod gamepad_link;
 mod herdr;
 mod rex;
 mod speaker;
@@ -7697,13 +7698,7 @@ impl Terminal {
                 ))?;
                 self.open_button_light();
             }
-            crate::gamepad::Change::Disconnected(name) => {
-                self.refresh.link.forget();
-                self.gamepad_transition(format!(
-                    "Xbox controller disconnected: {name}; held keys released"
-                ))?;
-                self.open_button_light();
-            }
+            crate::gamepad::Change::Disconnected(name) => self.xbox_disconnected(name)?,
         }
         Ok(())
     }
