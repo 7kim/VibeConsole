@@ -20828,6 +20828,94 @@ fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Unplug while the mouse stick is pushed: gilrs sends no axis-zero, so the session must
+/// still stop the pointer and leave the 16 ms tick.
+#[test]
+fn a_disconnect_stops_the_pointer_when_the_mouse_stick_was_pushed() {
+    let (dir, mut ui, _ran, _) = configure_session("pointer-unplug");
+    stand_in(&mut ui);
+    ui.gamepad.as_mut().unwrap().tuning.mouse = mappings::MouseStick::Left;
+    ui.gamepad.as_mut().unwrap().stand_in_stick(0, 1.0, 0.0);
+    ui.tick().unwrap();
+    assert!(
+        ui.pointer_moving,
+        "the pushed mouse stick moves the pointer"
+    );
+    ui.gamepad.as_mut().unwrap().stand_in_link(false);
+    ui.tick().unwrap();
+    assert!(
+        !ui.pointer_moving,
+        "no controller: the pointer must stop, notice {}",
+        ui.notice
+    );
+    assert_eq!(
+        ui.gamepad.as_ref().unwrap().analog.left,
+        (0.0, 0.0),
+        "stale stick after unplug"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two controllers: unplugging one releases only its keys. The other keeps a held mapping
+/// and a held layer button.
+#[test]
+fn unplugging_one_controller_keeps_the_other_held_key_and_layer() {
+    use vibeconsole_core::key::Key as K;
+    let dir =
+        std::env::temp_dir().join(format!("vibeconsole-two-pad-unplug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let [a, y, lb] = [0, 3, 4].map(Control::button);
+    let mut enter = Mapping::new(a, "Enter", "hold").unwrap();
+    enter.context = mappings::Context::xbox(1, 2);
+    let mut left = Mapping::new(y, "Left", "hold").unwrap();
+    left.context = mappings::Context::xbox(1, 2);
+    mappings::save(&path, &[enter, left]).unwrap();
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let saved = mappings::load_config(&path).unwrap().mappings;
+    ui.run_mappings = ui.context_mappings(&saved);
+    ui.modes.verify_context(false);
+    ui.modes.want_run();
+    ui.at_menu = true;
+    ui.modes.fake_suspended(true);
+    ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+    ui.use_gamepad(crate::gamepad::Pad::stand_in());
+    ui.tick().unwrap();
+    let recorded = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+    ui.gamepad.as_mut().unwrap().stand_in_link_on(1, true);
+    ui.tick().unwrap(); // plugging the second pad is a transition
+    ui.gamepad.as_mut().unwrap().stand_in_button_on(1, lb, true);
+    ui.tick().unwrap(); // layer change releases keys; then the holds below
+    {
+        let pad = ui.gamepad.as_mut().unwrap();
+        pad.stand_in_button_on(0, y, true);
+        pad.stand_in_button_on(1, a, true);
+    }
+    ui.tick().unwrap();
+    assert_eq!(ui.layer, 2, "LB on the remaining pad holds layer 2");
+    assert!(
+        recorded(&ui).contains(&(K::KEY_LEFT, true))
+            && recorded(&ui).contains(&(K::KEY_ENTER, true)),
+        "{:?}",
+        recorded(&ui)
+    );
+    ui.gamepad.as_mut().unwrap().stand_in_link_on(0, false);
+    ui.tick().unwrap();
+    let keys = recorded(&ui);
+    assert!(
+        keys.contains(&(K::KEY_LEFT, false)),
+        "unplugged pad's Y released: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|(k, down)| *k == K::KEY_ENTER && !*down),
+        "remaining pad still holds A: {keys:?}"
+    );
+    assert_eq!(ui.layer, 2, "remaining pad still holds LB");
+    assert_eq!(ui.layer_key, Some(lb));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7 ticket 40: with no verified MIDI program, Run drives a connected Xbox controller on
 /// its own: its buttons type, an Akai pad types nothing, and a program verified later
 /// suspends first, releasing a held Xbox key, before the full set takes over.
