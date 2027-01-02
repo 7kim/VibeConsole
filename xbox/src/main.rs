@@ -7,13 +7,12 @@ use evdev::{UinputAbsSetup, uinput::VirtualDevice};
 use nusb::MaybeFuture;
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Direction, In, Interrupt, Out};
-use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use vibeconsole_xbox::{choice, gip, pad, service, triggers};
+use vibeconsole_xbox::{choice, ff, gip, pad, service, triggers};
 
 /// GIP's interface: vendor class, subclass 0x47, protocol 0xD0 ([MS-GIPUSB] §2.2.9.1).
 const GIP_INTERFACE: (u8, u8, u8) = (0xFF, 0x47, 0xD0);
@@ -496,7 +495,7 @@ fn serve(
     requests: Option<&triggers::Requests>,
     stop: &AtomicBool,
 ) -> Result<()> {
-    let mut effects = HashMap::<i16, (u16, u16, Duration)>::new();
+    let mut games = ff::Games::default();
     let mut motors = triggers::Motors::default();
     let seen_input = &mut false;
     let started = Instant::now();
@@ -553,7 +552,9 @@ fn serve(
         if let Some(pulse) = pulse {
             motors.pulse(pulse, Instant::now());
         }
-        if motors.expire(Instant::now()) || pulse.is_some() {
+        let now = Instant::now();
+        let games_changed = games.apply(&mut motors, now);
+        if games_changed || motors.expire(now) || pulse.is_some() {
             controller.motors(motors.rumble())?;
         }
         let events = match pad.fetch_events() {
@@ -574,10 +575,18 @@ fn serve(
                     } = effect.kind
                     {
                         let length = Duration::from_millis(effect.replay.length.into());
-                        effects.insert(
+                        let delay = Duration::from_millis(effect.replay.delay.into());
+                        games.upload(
                             upload.effect_id(),
-                            (strong_magnitude, weak_magnitude, length),
+                            strong_magnitude,
+                            weak_magnitude,
+                            length,
+                            delay,
+                            Instant::now(),
                         );
+                        if games.apply(&mut motors, Instant::now()) {
+                            controller.motors(motors.rumble())?;
+                        }
                     }
                 }
                 EventSummary::UInput(event, UInputCode::UI_FF_ERASE, _) => {
@@ -585,21 +594,17 @@ fn serve(
                         .process_ff_erase(event)
                         .map_err(|e| format!("rumble erase: {e}"))?;
                     let id = erase.effect_id() as i16;
-                    effects.remove(&id);
+                    games.erase(id);
                     // Its stop may have been lost (a full event queue): erased is silent too.
-                    if motors.game(id, 0, 0, None) {
+                    if games.apply(&mut motors, Instant::now()) {
                         controller.motors(motors.rumble())?;
                     }
                 }
                 EventSummary::ForceFeedback(_, code, value) => {
-                    let Some(&(strong, weak, length)) = effects.get(&(code.0 as i16)) else {
-                        continue;
-                    };
-                    let (strong, weak) = if value > 0 { (strong, weak) } else { (0, 0) };
-                    // A length of 0 plays until stopped.
-                    let ends = (value > 0 && !length.is_zero()).then(|| Instant::now() + length);
-                    motors.game(code.0 as i16, strong, weak, ends);
-                    controller.motors(motors.rumble())?;
+                    games.playback(code.0 as i16, value, Instant::now());
+                    if games.apply(&mut motors, Instant::now()) {
+                        controller.motors(motors.rumble())?;
+                    }
                 }
                 _ => {}
             }
