@@ -1646,12 +1646,19 @@ pub fn source_said(
         .collect()
 }
 /// v9 ticket 03 review: the agent process of hook session `id` (0: none found).
+/// A start time, when the file has one, tells a reused PID from the old process.
 pub fn session_pid_in(dir: &Path, id: &str) -> Option<u32> {
     if !valid_session_id(id) {
         return None;
     }
     let text = std::fs::read_to_string(dir.join(format!("session-{id}"))).ok()?;
-    text.split('\t').nth(1)?.parse().ok()
+    let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
+    let pid = fields.get(1)?.parse::<u32>().ok()?;
+    let started = match fields.get(5).copied().filter(|at| !at.is_empty()) {
+        None => None,
+        Some(at) => Some(at.parse::<u64>().ok()?),
+    };
+    (pid == 0 || process::same_start(pid, started)).then_some(pid)
 }
 /// The `source_states` entry a session in `cwd` belongs to: the deepest light folder holding
 /// it, else (with `other`) its own folder.
@@ -5375,6 +5382,47 @@ mod tests {
             text,
             format!("thinking\t{pid}\tclaude\t/work/live\t{pane}\t{started}\n")
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The PID stored for a hook session is that session's process only while the start
+    /// time still matches. A reused PID is gone; an older file without a start time still
+    /// returns the stored PID.
+    #[test]
+    fn a_reused_pid_is_not_the_hook_session_process() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-session-pid-reuse-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let started = process::started(pid).expect("this process has a start time");
+        let reused = started.wrapping_add(1);
+        std::fs::write(
+            dir.join("session-live-1"),
+            format!("thinking\t{pid}\tclaude\t/work/live\t\t{started}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("session-reused-2"),
+            format!("needs-input\t{pid}\tclaude\t/work/dead\t\t{reused}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("session-old-3"),
+            format!("finished\t{pid}\tclaude\t/work/old\t\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("session-none-4"),
+            "thinking\t0\tclaude\t/work/none\t\n",
+        )
+        .unwrap();
+        assert_eq!(session_pid_in(&dir, "live-1"), Some(pid));
+        assert_eq!(session_pid_in(&dir, "reused-2"), None);
+        assert_eq!(session_pid_in(&dir, "old-3"), Some(pid));
+        assert_eq!(session_pid_in(&dir, "none-4"), Some(0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
