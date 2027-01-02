@@ -2130,12 +2130,23 @@ fn detect_says_whether_the_xbox_button_is_mapped() {
     assert_eq!(ui.notice, "Xbox controller ready: Stand-in controller");
     let mut config = mappings::load_config(&path).unwrap();
     config.mappings.push(guide_on(1));
+    mappings::save_config(&path, &config).unwrap();
+    let saved_tap = mappings::load_config(&path).unwrap();
+    assert!(
+        saved_tap.mappings.iter().any(|m| {
+            m.control == guide_on(1).control && m.context == mappings::Context::xbox(1, 1)
+        }),
+        "the tap mapping is saved"
+    );
     let view = redraw(&mut ui);
     assert!(
         view.contains("Xbox (built-in: profiles and lock)"),
         "a tap keeps the lock: {view}"
     );
     let mut config = mappings::load_config(&path).unwrap();
+    config.mappings.retain(|m| {
+        !(m.control == guide_on(1).control && m.context == mappings::Context::xbox(1, 1))
+    });
     config.mappings.push(guide_hold_on(1));
     config.xbox_names[0] = "Desktop".into();
     mappings::save_config(&path, &config).unwrap();
@@ -2143,9 +2154,12 @@ fn detect_says_whether_the_xbox_button_is_mapped() {
     assert!(view.contains("Xbox (hold mapped: lock off)"), "{view}");
     assert!(!view.contains("A (mapped"), "only the Xbox button");
     // Change the file between refresh and rendering. Only the next refresh sees it.
+    // Same length, in place: size and a coarse timestamp can both stay put.
     let saved = dir.join("mappings.json");
     let valid = std::fs::read(&saved).unwrap();
-    std::fs::write(&saved, b"invalid JSON").unwrap();
+    let mut broken = valid.clone();
+    broken[0] = b'!';
+    std::fs::write(&saved, &broken).unwrap();
     ui.last_xbox = true;
     for _ in 0..2 {
         let view = shown(&ui);

@@ -709,7 +709,8 @@ trait Ui: Screen + Devices + Host {}
 /// A blanket impl: any type with all three is a `Ui`, with nothing more to write.
 impl<T: Screen + Devices + Host> Ui for T {}
 
-type ConfigFileStamp = std::result::Result<((u64, u64), std::time::SystemTime), io::ErrorKind>;
+type ConfigFileStamp =
+    std::result::Result<((u64, u64), std::time::SystemTime, u64, u64), io::ErrorKind>;
 
 struct DetectXbox {
     files: [ConfigFileStamp; vibeconsole_core::config::FILES.len()],
