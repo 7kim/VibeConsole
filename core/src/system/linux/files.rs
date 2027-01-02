@@ -22,6 +22,23 @@ pub fn owner_only_dir(builder: &mut DirBuilder) -> &mut DirBuilder {
 pub fn make_owner_only(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, Permissions::from_mode(0o600))
 }
+/// Permission bits `fs::write` gives a new file under this process's umask.
+pub fn umask_mode() -> u32 {
+    let mask = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Umask:")
+                    .and_then(|text| u32::from_str_radix(text.trim(), 8).ok())
+            })
+        })
+        .unwrap_or(0o022);
+    0o666 & !mask
+}
+/// Sets `path` to `mode`.
+pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    std::fs::set_permissions(path, Permissions::from_mode(mode))
+}
 /// Gives an existing folder to this user alone.
 pub fn make_dir_owner_only(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, Permissions::from_mode(0o700))
