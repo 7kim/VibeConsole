@@ -133,7 +133,17 @@ pub(crate) fn call(
     tokens: &mut Tokens,
     limit: Duration,
 ) -> crate::Result<Value> {
-    call_or_cancel(from, to, id, method, params, tokens, limit, &|| false)
+    call_or_cancel(
+        from,
+        to,
+        id,
+        method,
+        params,
+        tokens,
+        limit,
+        &|| false,
+        &|_| {},
+    )
 }
 
 /// v7.9 ticket 148: [`call`] that also ends, as "<method>: cancelled", once `cancelled` says so.
@@ -147,6 +157,7 @@ pub(crate) fn call_or_cancel(
     tokens: &mut Tokens,
     limit: Duration,
     cancelled: &dyn Fn() -> bool,
+    stale: &dyn Fn(&Value),
 ) -> crate::Result<Value> {
     send(
         to,
@@ -160,6 +171,11 @@ pub(crate) fn call_or_cancel(
                 return Err(format!("{method}: {}", error["message"]).into());
             }
             return Ok(message["result"].clone());
+        }
+        // A reply to an earlier request (it arrived after that call gave up).
+        if message.get("id").is_some() && message.get("method").is_none() {
+            stale(&message);
+            continue;
         }
         note(&message, tokens, method)?;
     }
