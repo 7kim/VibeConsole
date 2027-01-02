@@ -1709,22 +1709,42 @@ fn within(cwd: &str, folder: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Same 5 s limit as the other tmux lookups hooks run (`own_terminal::ask`). `$TMUX` stays,
+/// so the query reaches this pane's server.
+const PANE_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Asks this pane's tmux, and gives up after [`PANE_LOOKUP_LIMIT`].
+fn pane_ask(program: &str, args: &[String]) -> Result<String> {
+    let never = || false;
+    let said = crate::actions::dispatch_bytes(
+        crate::program(program),
+        args,
+        &never,
+        1 << 20,
+        PANE_LOOKUP_LIMIT,
+    )?;
+    String::from_utf8(said)
+        .map(|said| said.trim_end().to_owned())
+        .map_err(Into::into)
+}
+
 /// `session<TAB>window` of the pane in $TMUX_PANE, None when there is no such live pane.
 fn pane_window() -> Option<String> {
-    let pane = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())?;
-    let output = crate::program("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &pane,
-            "#{session_name}\t#{window_name}",
-        ])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    Some(String::from_utf8(output.stdout).ok()?.trim_end().to_owned())
+    let pane = std::env::var("TMUX_PANE").ok();
+    pane_window_with(pane.as_deref(), &mut pane_ask)
+}
+
+/// Looks the pane up through `run`. A tmux that fails or does not answer is no live pane.
+fn pane_window_with(pane: Option<&str>, run: crate::own_terminal::Run<'_>) -> Option<String> {
+    let pane = pane.filter(|p| !p.is_empty())?;
+    let args = crate::actions::strings(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{session_name}\t#{window_name}",
+    ]);
+    run("tmux", &args).ok()
 }
 
 fn own_window(pane: Option<&str>, window: &str) -> bool {
@@ -3561,6 +3581,67 @@ fn hooks(tool: Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::AgentState::{Finished, Idle, NeedsDecision, NeedsInput, NotRunning, Thinking};
+    /// A stuck tmux must not block a hook: the pane lookup gives up, and the pane is not
+    /// the agent's own window. The runner is injected; no real tmux is started.
+    #[test]
+    fn a_tmux_that_does_not_answer_is_not_the_agents_own_window() {
+        let mut asked = Vec::new();
+        let window = pane_window_with(Some("%9"), &mut |program, args| {
+            asked.push(format!("{program} {}", args.join(" ")));
+            Ok("vibe\tcodex".into())
+        });
+        assert_eq!(
+            asked,
+            ["tmux display-message -p -t %9 #{session_name}\t#{window_name}"]
+        );
+        assert_eq!(window.as_deref(), Some("vibe\tcodex"));
+        assert!(own_window(window.as_deref(), "codex"));
+
+        for unanswered in [
+            "tmux dispatch timed out",
+            "tmux: exit status: 1: no server running",
+        ] {
+            let window = pane_window_with(Some("%9"), &mut |_, _| Err(unanswered.into()));
+            assert_eq!(window, None, "{unanswered}");
+            assert!(!own_window(window.as_deref(), "codex"), "{unanswered}");
+        }
+        assert_eq!(
+            pane_window_with(None, &mut |_, _| Ok("vibe\tcodex".into())),
+            None
+        );
+        assert_eq!(
+            pane_window_with(Some(""), &mut |_, _| Ok("vibe\tcodex".into())),
+            None
+        );
+    }
+    /// The production lookup uses the same short limit as other hook tmux calls: a stand-in
+    /// that never answers is given up, and the pane is not the agent's own window.
+    #[test]
+    fn a_hung_tmux_pane_lookup_gives_up() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root =
+            std::env::temp_dir().join(format!("vibeconsole-pane-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/tmux"), "exec sleep 30\n").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let worker_root = root.clone();
+        std::thread::spawn(move || {
+            let _stand_in = crate::StandIn::set(&worker_root);
+            let _ = tx.send(pane_window_with(Some("%9"), &mut pane_ask));
+        });
+        let answered = rx.recv_timeout(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            answered.expect("tmux pane lookup did not finish within 10 s"),
+            None
+        );
+        assert!(!own_window(None, "codex"));
+    }
     /// v9 ticket 107: a herdr that hangs isn't one with no agents.
     #[test]
     fn a_herdr_that_hangs_has_not_answered() {
