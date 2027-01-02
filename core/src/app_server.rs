@@ -444,15 +444,17 @@ fn turn_events(
                 {
                     return;
                 }
+                // A start whose id was already seen belongs to an earlier prompt.
                 if turn.is_none()
                     && shared.running.load(Ordering::SeqCst)
-                    && id.as_ref().is_some_and(|id| {
-                        prior_id(&shared, id) || shared.prior_open.load(Ordering::SeqCst)
-                    })
+                    && id.as_ref().is_some_and(|id| prior_id(&shared, id))
                 {
-                    if let Some(id) = id.as_ref() {
-                        remember_prior(&shared, id);
-                    }
+                    return;
+                }
+                // After a timeout with no bound id, an unseen start may be the old turn.
+                // Do not bind it and do not record it: the current turn's own start is also
+                // unseen, and recording either id would make that turn's completion look stale.
+                if turn.is_none() && shared.prior_open.load(Ordering::SeqCst) && id.is_some() {
                     return;
                 }
                 native_completed = false;
@@ -525,6 +527,9 @@ fn turn_events(
                 shared.began.store(false, Ordering::SeqCst);
                 shared.awaiting_reply.store(false, Ordering::SeqCst);
                 shared.prior_open.store(false, Ordering::SeqCst);
+                if let Some(id) = id {
+                    remember_prior(&shared, id);
+                }
                 *turn = None;
                 pending.clear();
                 let _ = std::fs::remove_file(&waiting);
@@ -654,6 +659,7 @@ fn apply_held_completion(shared: &Shared) {
     if let Some(id) = id {
         remember_prior(shared, id);
     }
+    shared.prior_open.store(false, Ordering::SeqCst);
     *turn = None;
     drop(turn);
     let Some((dir, agent)) = shared
@@ -851,7 +857,13 @@ struct Shared {
     turn: Mutex<Option<String>>,
     /// Every turn id seen on this session, so a late event cannot end the current prompt.
     prior_ids: Mutex<Vec<String>>,
-    /// The previous prompt timed out without a bound turn id; its late events may still arrive.
+    /// The previous prompt timed out without a bound turn id.
+    /// State rules:
+    /// - A reply's turn id is recorded when the reader receives it, before later notifications.
+    /// - A start or completion whose id was already seen is not the current id-less turn.
+    /// - After a timeout, an unseen start is not bound: it may be the old turn, and the
+    ///   current turn's own start is also unseen. The current turn still ends on its completion.
+    /// - An unseen completion id cannot be told from the current id-less turn's own end.
     prior_open: AtomicBool,
     /// A `turn/completed` that arrived before the caller processed the `turn/start` reply.
     held_completion: Mutex<Option<Value>>,
@@ -1003,7 +1015,13 @@ fn start(
                 return Err(stage(&"cancelled").into());
             }
             let events = turn_events(dir.to_owned(), agent.to_owned(), shared.clone());
-            match connect_with_hook(&socket, LIMIT, hook_socket.as_ref(), events) {
+            match connect_with_hook(
+                &socket,
+                LIMIT,
+                hook_socket.as_ref(),
+                Some(shared.clone()),
+                events,
+            ) {
                 Ok(connection) => break connection,
                 Err(e) if since.elapsed() >= LIMIT => {
                     return Err(stage(&format!("no socket in {} s: {e}", LIMIT.as_secs())).into());
@@ -1278,13 +1296,14 @@ pub fn connect(
     limit: Duration,
     notify: impl FnMut(Value) + Send + 'static,
 ) -> io::Result<(Frames, Receiver<io::Result<String>>)> {
-    connect_with_hook(socket, limit, None, notify)
+    connect_with_hook(socket, limit, None, None, notify)
 }
 
 fn connect_with_hook(
     socket: &Path,
     limit: Duration,
     hook: Option<&UnixDatagram>,
+    shared: Option<Arc<Shared>>,
     mut notify: impl FnMut(Value) + Send + 'static,
 ) -> io::Result<(Frames, Receiver<io::Result<String>>)> {
     let mut stream = UnixStream::connect(socket)?;
@@ -1335,6 +1354,13 @@ fn connect_with_hook(
             drop(text);
             if message["method"] == HOOK {
                 continue;
+            }
+            // Record a reply's turn id before any later notification on this thread.
+            if let Some(shared) = &shared
+                && message.get("id").is_some()
+                && message.get("method").is_none()
+            {
+                remember_reply(shared, &message);
             }
             // Notifications and server requests (ticket 145) go to `notify`; replies to calls.
             if message.get("id").is_none() || message.get("method").is_some() {
@@ -2625,6 +2651,10 @@ mod tests {
                 .unwrap(),
         );
         events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"uNow","status":"inProgress"}}}"#)
+                .unwrap(),
+        );
+        events(
             kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uNow","status":"completed"}}}"#)
                 .unwrap(),
         );
@@ -2674,6 +2704,182 @@ mod tests {
             "turn/completed: a completion after the timed-out reply left the agent stuck running"
         );
         assert!(!shared.awaiting_reply.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An id-less turn that ends on its completion must remember that id, so a duplicate
+    /// cannot clear the next id-less turn.
+    #[test]
+    fn a_completion_without_a_start_is_remembered_for_the_next_id_less_turn() {
+        let dir = folder("app-server-complete-no-start");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (mut to, reply) = answers(r#"{"id":3,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            3,
+            "t-9",
+            &shared,
+            "go",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(!shared.running.load(Ordering::SeqCst));
+        let (mut next, reply) = answers(r#"{"id":4,"result":{}}"#);
+        turn(
+            &reply,
+            &mut next,
+            4,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: a duplicate end cleared the next id-less turn"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A late reply queued before an old completion must be recorded before that completion runs.
+    #[test]
+    fn a_queued_late_reply_is_recorded_before_the_old_completion() {
+        let dir = folder("app-server-reply-before-complete");
+        let socket = socket_path(&dir, "cx");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            let out = Mutex::new(stream.try_clone().unwrap());
+            read_message(&mut stream, &out).unwrap().unwrap(); // first turn/start, no reply
+            let second = read_message(&mut stream, &out).unwrap().unwrap();
+            let id = serde_json::from_str::<Value>(&second).unwrap()["id"].clone();
+            let reply = json!({"id": id, "result": {}}).to_string();
+            stream
+                .write_all(&frame(0x1, reply.as_bytes(), false))
+                .unwrap();
+            go_rx.recv().unwrap();
+            let late = r#"{"id":1,"result":{"turn":{"id":"uOld","status":"inProgress"}}}"#;
+            stream
+                .write_all(&frame(0x1, late.as_bytes(), false))
+                .unwrap();
+            let done = r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uOld","status":"completed"}}}"#;
+            stream
+                .write_all(&frame(0x1, done.as_bytes(), false))
+                .unwrap();
+            done_tx.send(()).unwrap();
+            stream
+        });
+        let shared = Arc::new(Shared::default());
+        let events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (mut to, from) =
+            connect_with_hook(&socket, LIMIT, None, Some(shared.clone()), events).unwrap();
+        let failed = turn(
+            &from,
+            &mut to,
+            1,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.04 s");
+        turn(
+            &from,
+            &mut to,
+            2,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        go_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+        let since = Instant::now();
+        while shared.running.load(Ordering::SeqCst) && since.elapsed() < Duration::from_millis(300)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: an old completion ran before its queued reply was recorded"
+        );
+        drop(to);
+        let _ = server.join();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An old completion whose id was never seen cannot be told from the current id-less
+    /// turn's own completion. This pins that limit.
+    #[test]
+    fn an_unseen_completion_id_still_ends_an_id_less_turn() {
+        let dir = folder("app-server-unseen-complete");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (_open, silent) = std::sync::mpsc::channel();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        let (mut to, reply) = answers(r#"{"id":7,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            7,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        // Limit: Codex does not say which prompt an unseen completion id belongs to. After a
+        // timeout with no reply and no start, that id may be the old turn or the current one.
+        // The current id-less turn treats it as its own end, because ignoring it would leave
+        // the agent busy when the current reply and start also carried no id.
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uGhost","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            !shared.running.load(Ordering::SeqCst),
+            "turn/completed: an unseen id is the only end an id-less turn can show"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
