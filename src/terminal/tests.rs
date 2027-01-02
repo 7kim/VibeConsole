@@ -20853,6 +20853,11 @@ fn a_disconnect_stops_the_pointer_when_the_mouse_stick_was_pushed() {
         (0.0, 0.0),
         "stale stick after unplug"
     );
+    assert!(
+        ui.notice.contains("held keys released"),
+        "last pad gone: {}",
+        ui.notice
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -20913,6 +20918,50 @@ fn unplugging_one_controller_keeps_the_other_held_key_and_layer() {
     );
     assert_eq!(ui.layer, 2, "remaining pad still holds LB");
     assert_eq!(ui.layer_key, Some(lb));
+    assert!(
+        ui.notice.contains("Xbox controller disconnected"),
+        "{}",
+        ui.notice
+    );
+    assert!(
+        !ui.notice.contains("held keys released"),
+        "partial disconnect must not claim every key was released: {}",
+        ui.notice
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A layer button held only on the pad that unplugs: the layer returns to 1.
+#[test]
+fn unplugging_the_pad_that_holds_the_layer_button_resets_the_layer() {
+    let dir = std::env::temp_dir().join(format!("vibeconsole-layer-unplug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    mappings::save(&path, &[]).unwrap();
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    ui.modes.verify_context(false);
+    ui.modes.want_run();
+    ui.at_menu = true;
+    ui.modes.fake_suspended(true);
+    ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+    ui.use_gamepad(crate::gamepad::Pad::stand_in());
+    ui.tick().unwrap();
+    let lb = Control::button(4);
+    ui.gamepad.as_mut().unwrap().stand_in_link_on(1, true);
+    ui.tick().unwrap();
+    ui.gamepad.as_mut().unwrap().stand_in_button_on(0, lb, true);
+    ui.tick().unwrap();
+    assert_eq!(ui.layer, 2, "LB on pad 0 holds layer 2");
+    ui.gamepad.as_mut().unwrap().stand_in_link_on(0, false);
+    ui.tick().unwrap();
+    assert_eq!(ui.layer, 1, "leaving pad's LB released: layer 1");
+    assert_eq!(ui.layer_key, None);
+    assert_eq!(
+        ui.gamepad.as_ref().unwrap().connected().len(),
+        1,
+        "the other pad stays connected"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -15,7 +15,7 @@ impl Terminal {
             .as_ref()
             .is_some_and(|pad| !pad.connected().is_empty());
         if remaining {
-            let notice = format!("Xbox controller disconnected: {name}; held keys released");
+            let notice = format!("Xbox controller disconnected: {name}");
             self.xbox_notice = notice.clone();
             self.notice = notice;
         } else {

@@ -2160,6 +2160,10 @@ pub struct Pad {
     pub tuning: crate::mappings::Tuning,
     hard_triggers: [bool; 2],
     pulls: [TriggerPull; 2],
+    /// Which pad started the pull on LT/RT. Shared pull state; a leaving pad cancels only its own.
+    pull_from: [Option<usize>; 2],
+    /// Which pad began the gesture stroke on each stick.
+    gesture_from: [Option<usize>; 2],
     trigger_transition: std::time::Instant,
     /// v9 ticket 128: a press reported up to here is dropped when read ([`Pad::drop_queued`]).
     dropped_until: Option<std::time::Instant>,
@@ -2223,6 +2227,8 @@ impl Pad {
             tuning: crate::mappings::Tuning::default(),
             hard_triggers: [false; 2],
             pulls: Default::default(),
+            pull_from: [None; 2],
+            gesture_from: [None; 2],
             trigger_transition: std::time::Instant::now(),
             dropped_until: None,
             stale_layer: None,
@@ -2402,6 +2408,8 @@ impl Pad {
         self.trigger_transition = self.time.now();
         self.pulls.iter_mut().for_each(TriggerPull::cancel);
         self.gestures.cancel();
+        self.pull_from = [None; 2];
+        self.gesture_from = [None; 2];
         self.pending = Vec::new().into_iter();
     }
     /// A transition that changes what a press does: presses still unread fire nothing, as a
@@ -2677,13 +2685,53 @@ impl Pad {
             return vec![Change::Disconnected(name.to_owned())];
         }
         self.rebuild_combined();
-        let mut changes: Vec<Change> = before
-            .difference(&self.down)
-            .copied()
-            .map(|control| Change::Event(Event::Release(control, ReleaseType::ButtonUp)))
-            .collect();
-        changes.push(Change::Disconnected(name.to_owned()));
+        self.drop_leaving_pulls_and_gestures(id);
+        // Disconnected first: a layer-button Release is a transition that clears pending,
+        // which would drop the disconnect if it came after.
+        let mut changes = vec![Change::Disconnected(name.to_owned())];
+        changes.extend(
+            before
+                .difference(&self.down)
+                .copied()
+                .map(|control| Change::Event(Event::Release(control, ReleaseType::ButtonUp))),
+        );
         changes
+    }
+
+    /// Pulls and gesture strokes are shared. Cancel those the leaving pad started, unless a
+    /// remaining pad still holds that trigger or is still pushing that stick.
+    fn drop_leaving_pulls_and_gestures(&mut self, id: usize) {
+        let dead = f32::from(self.tuning.dead_zone);
+        for side in 0..2 {
+            let trigger = Control::button(6 + side as u8);
+            if self.pull_from[side] == Some(id) {
+                if self.down.contains(&trigger) {
+                    self.pull_from[side] = self.live.iter().copied().find(|pad| {
+                        self.held
+                            .get(pad)
+                            .is_some_and(|held| held.down.contains(&trigger))
+                    });
+                } else {
+                    self.pulls[side].cancel();
+                    self.pull_from[side] = None;
+                }
+            }
+            let stick = [self.analog.left, self.analog.right][side];
+            let remaining_push = stick.0.hypot(stick.1) * 100.0 > dead;
+            if self.gesture_from[side] == Some(id) {
+                if remaining_push {
+                    self.gesture_from[side] = self.live.iter().copied().find(|pad| {
+                        self.held.get(pad).is_some_and(|held| {
+                            let s = [held.analog.left, held.analog.right][side];
+                            s.0.hypot(s.1) * 100.0 > dead
+                        })
+                    });
+                } else {
+                    self.gestures.forget(side);
+                    self.gesture_from[side] = None;
+                }
+            }
+        }
     }
 
     fn poll_changes(&mut self, selecting_program: bool) -> Vec<Change> {
@@ -2750,9 +2798,12 @@ impl Pad {
                             // Always lets go, whatever its time: after a transition the pull is
                             // idle and this sends nothing.
                             changes.extend(self.pulls[side].release(control));
+                            self.pull_from[side] = None;
                         } else if reported > self.trigger_transition {
                             // Use report time so a full pull buffered in one poll keeps its timing.
                             let hard = self.hard_triggers[side] && !selecting_program;
+                            let started =
+                                matches!(physical.first(), Some(Change::Event(Event::Press(_))));
                             let pull = &mut self.pulls[side];
                             changes.extend(match physical.first() {
                                 Some(Change::Event(Event::Press(_))) => pull.start(
@@ -2763,6 +2814,9 @@ impl Pad {
                                 ),
                                 _ => pull.update(control, value, reported),
                             });
+                            if started {
+                                self.pull_from[side] = Some(event.id);
+                            }
                         }
                         // Older reports still update travel and the release latch above.
                         continue;
@@ -2782,6 +2836,7 @@ impl Pad {
                     }
                     let stick = [self.analog.left, self.analog.right][side];
                     let now = self.open_for().as_millis() as u64;
+                    self.gesture_from[side] = Some(event.id);
                     let made =
                         (self.gestures).motion(side, stick, &self.tuning, &mut self.down, now);
                     if old {
@@ -3834,6 +3889,120 @@ mod tests {
         assert!(
             after.iter().any(|c| matches!(c, Change::Disconnected(_))),
             "{after:?}"
+        );
+    }
+
+    /// Review repro: a pending hard-trigger pull on the leaving pad must not fire later.
+    #[test]
+    fn a_pending_pull_on_the_leaving_pad_fires_nothing_later() {
+        let mut pad = Pad::stand_in();
+        pad.time = Clock::stopped();
+        let clock = pad.time.clone();
+        pad.tuning.hard_point = Some(90);
+        pad.hard_triggers = [true; 2];
+        pad.stand_in_link_on(1, true);
+        while pad.poll(false).is_some() {}
+        pad.stand_in_trigger_on(0, true, 0.5);
+        let mut started = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            started.push(change);
+        }
+        pad.stand_in_link_on(0, false);
+        while pad.poll(false).is_some() {}
+        clock.advance(std::time::Duration::from_millis(200));
+        let mut later = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            later.push(change);
+        }
+        assert!(
+            later.is_empty(),
+            "pending pull fired after the pad left: started {started:?} later {later:?}"
+        );
+    }
+
+    /// Same shared state as pulls: a hold gesture begun on the leaving pad must not fire later.
+    #[test]
+    fn a_gesture_begun_on_the_leaving_pad_fires_nothing_later() {
+        let mut pad = Pad::stand_in();
+        pad.time = Clock::stopped();
+        let clock = pad.time.clone();
+        pad.tuning.sticks[0] = crate::mappings::StickMode::sectors();
+        let hold = Gesture::Hold(0).control(0);
+        let mut mapping = Mapping::new(hold, "F9", "tap").unwrap();
+        mapping.context = crate::mappings::Context::xbox(1, 1);
+        pad.set_gestures(&[mapping]);
+        pad.stand_in_link_on(1, true);
+        while pad.poll(false).is_some() {}
+        pad.stand_in_stick_on(0, 0, 1.0, 0.0);
+        while pad.poll(false).is_some() {}
+        pad.stand_in_link_on(0, false);
+        while pad.poll(false).is_some() {}
+        clock.advance(std::time::Duration::from_millis(800));
+        let mut later = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            later.push(change);
+        }
+        assert!(
+            later.is_empty(),
+            "gesture fired after the pad left: {later:?}"
+        );
+    }
+
+    /// Two pads holding the same button: unplugging one leaves the button held.
+    #[test]
+    fn a_button_held_on_both_pads_stays_held_when_one_leaves() {
+        let mut pad = Pad::stand_in();
+        let a = Control::button(0);
+        pad.stand_in_link_on(1, true);
+        pad.stand_in_button_on(0, a, true);
+        pad.stand_in_button_on(1, a, true);
+        while pad.poll(false).is_some() {}
+        assert!(pad.down.contains(&a));
+        pad.stand_in_link_on(0, false);
+        let mut after = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            after.push(change);
+        }
+        assert!(
+            pad.down.contains(&a),
+            "remaining pad still holds A: {:?}",
+            pad.down
+        );
+        assert!(
+            after.iter().all(|c| !matches!(
+                c,
+                Change::Event(Event::Release(control, _)) if *control == a
+            )),
+            "A released while the other pad still holds it: {after:?}"
+        );
+    }
+
+    /// A layer button held only on the leaving pad is released with that pad.
+    #[test]
+    fn a_layer_button_held_only_on_the_leaving_pad_is_released() {
+        let mut pad = Pad::stand_in();
+        let lb = Control::button(4);
+        assert!(pad.is_layer_key(lb));
+        pad.stand_in_link_on(1, true);
+        pad.stand_in_button_on(0, lb, true);
+        while pad.poll(false).is_some() {}
+        assert!(pad.down.contains(&lb));
+        pad.stand_in_link_on(0, false);
+        let mut after = Vec::new();
+        while let Some(change) = pad.poll(false) {
+            after.push(change);
+        }
+        assert!(
+            !pad.down.contains(&lb),
+            "leaving pad's LB still down: {:?}",
+            pad.down
+        );
+        assert!(
+            after.iter().any(|c| matches!(
+                c,
+                Change::Event(Event::Release(control, _)) if *control == lb
+            )),
+            "LB was not released: {after:?}"
         );
     }
 
