@@ -694,9 +694,17 @@ pub(crate) fn lines(mut command: Command) -> Result<(Stream, mpsc::Receiver<Stri
     let out = stream.0.stdout.take().ok_or("events: no output")?;
     let (sender, lines) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in std::io::BufReader::new(out).lines().map_while(|l| l.ok()) {
-            if sender.send(line).is_err() {
-                return;
+        // `BufRead::lines` reports invalid UTF-8 as `InvalidData` and consumes that line, so the
+        // next `next` is the following line. A real read error or EOF still ends the reader.
+        for line in std::io::BufReader::new(out).lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                Err(_) => return,
             }
         }
     });
@@ -1304,5 +1312,25 @@ mod tests {
         assert_eq!(missing(Host::Tmux), None);
         let error = run(&strings(&["ls"]), &|| false).unwrap_err();
         assert_eq!(error.to_string(), NO_REX);
+    }
+
+    /// Rex and herdr share this reader. One line that isn't UTF-8 used to end it, so later
+    /// events never arrived and states stopped updating until the next retry.
+    #[test]
+    fn an_event_line_that_is_not_utf8_is_skipped() {
+        let mut command = Command::new("sh");
+        command.args(["-c", r"printf 'before\n\377\nafter\n'"]);
+        let (_stream, heard) = lines(command).unwrap();
+        let wait = Duration::from_secs(2);
+        assert_eq!(heard.recv_timeout(wait).as_deref(), Ok("before"));
+        assert_eq!(
+            heard.recv_timeout(wait).as_deref(),
+            Ok("after"),
+            "the reader stopped at a line that isn't UTF-8"
+        );
+        assert!(matches!(
+            heard.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 }
