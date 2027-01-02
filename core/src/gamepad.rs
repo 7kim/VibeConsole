@@ -2443,6 +2443,7 @@ impl Pad {
                         .share_look
                         .again(std::time::Instant::now(), connected, found)
                     {
+                        self.share.let_go(&mut self.share_read);
                         self.share = ShareKeys::open(gilrs);
                     }
                 }
@@ -2473,6 +2474,7 @@ impl Pad {
                 _ => continue,
             };
             if let Raw::Kind(Kind::Connected | Kind::Disconnected) = raw {
+                self.share.let_go(&mut self.share_read);
                 self.share = ShareKeys::open(gilrs);
                 self.share_look = ShareLook::opened(std::time::Instant::now());
             }

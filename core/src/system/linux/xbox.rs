@@ -1216,10 +1216,31 @@ pub(crate) fn share_device(
             (*vendor, *product) == ids && name.starts_with(pad.as_str())
         })
 }
+/// One Share input device: a real evdev node, or a stand-in in tests.
+pub(crate) trait ShareInput {
+    fn name(&self) -> String;
+    fn fetch_events(&mut self) -> std::io::Result<Vec<evdev::InputEvent>>;
+}
+impl ShareInput for evdev::Device {
+    fn name(&self) -> String {
+        evdev::Device::name(self)
+            .unwrap_or("Xbox controller")
+            .to_owned()
+    }
+    fn fetch_events(&mut self) -> std::io::Result<Vec<evdev::InputEvent>> {
+        Ok(evdev::Device::fetch_events(self)?.collect())
+    }
+}
+/// One opened Share device, the key it reports, and whether that key is down.
+pub(crate) struct ShareDevice {
+    input: Box<dyn ShareInput>,
+    key: evdev::KeyCode,
+    down: bool,
+}
 /// v7.9 ticket 18: the input devices Share is read from, each with its Share key. Nothing is
 /// grabbed, so the key reaches the desktop as well.
 #[derive(Default)]
-pub(crate) struct ShareKeys(pub(crate) Vec<(evdev::Device, evdev::KeyCode)>);
+pub(crate) struct ShareKeys(pub(crate) Vec<ShareDevice>);
 impl ShareKeys {
     /// The devices of `gilrs`'s controllers (ours only) that have a Share key. Scanned at open,
     /// on each connect or disconnect and, while none is found, as [`ShareLook`] says.
@@ -1245,42 +1266,104 @@ impl ShareKeys {
                     let keys = device.supported_keys()?;
                     let (key, _) = SHARE_KEYS.iter().find(|(key, _)| keys.contains(*key))?;
                     device.set_nonblocking(true).ok()?;
-                    Some((device, *key))
+                    Some(ShareDevice {
+                        input: Box::new(device),
+                        key: *key,
+                        down: false,
+                    })
                 })
                 .collect(),
         )
     }
     /// Share's key, as Detect names it.
     pub(crate) fn key(&self) -> Option<&'static str> {
-        let (_, key) = self.0.first()?;
+        let key = self.0.first()?.key;
         SHARE_KEYS
             .iter()
-            .find(|(k, _)| k == key)
+            .find(|(k, _)| *k == key)
             .map(|(_, name)| *name)
     }
-    /// Share's presses and releases since the last read (key repeats skipped); a device that
-    /// fails to read (unplugged) is dropped.
+    /// Share's presses and releases since the last read (key repeats skipped). WouldBlock and
+    /// Interrupted keep the device; any other read error drops it. If that leaves Share held
+    /// on no remaining device, one release is queued so the mapping lets go.
     pub(crate) fn read(&mut self, into: &mut std::collections::VecDeque<Input>) {
-        self.0.retain_mut(|(device, key)| {
-            let name = device.name().unwrap_or("Xbox controller").to_owned();
-            match device.fetch_events() {
+        let mut lost_held = None;
+        self.0.retain_mut(|device| {
+            let name = device.input.name();
+            match device.input.fetch_events() {
                 Ok(events) => {
                     into.extend(
                         events
+                            .into_iter()
                             .filter(|e| e.event_type() == evdev::EventType::KEY)
-                            .filter(|e| e.code() == key.0 && e.value() != 2)
-                            .map(|e| Input {
-                                raw: Raw::Kind(Kind::Share(e.value() == 1)),
-                                time: e.timestamp(),
-                                name: name.clone(),
-                                dropped: false,
+                            .filter(|e| e.code() == device.key.0 && e.value() != 2)
+                            .map(|e| {
+                                let down = e.value() == 1;
+                                device.down = down;
+                                Input {
+                                    raw: Raw::Kind(Kind::Share(down)),
+                                    time: e.timestamp(),
+                                    name: name.clone(),
+                                    dropped: false,
+                                }
                             }),
                     );
                     true
                 }
-                Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    true
+                }
+                Err(_) => {
+                    if device.down {
+                        lost_held = Some(name);
+                    }
+                    false
+                }
             }
         });
+        if let Some(name) = lost_held
+            && !self.0.iter().any(|device| device.down)
+        {
+            into.push_back(share_release(name));
+        }
+    }
+    /// Devices about to be replaced or dropped: a held Share is released once, then forgotten.
+    pub(crate) fn let_go(&mut self, into: &mut std::collections::VecDeque<Input>) {
+        let Some(held) = self.0.iter().find(|device| device.down) else {
+            return;
+        };
+        let name = held.input.name();
+        for device in &mut self.0 {
+            device.down = false;
+        }
+        into.push_back(share_release(name));
+    }
+    /// Tests: Share devices that answer from a script, never a real node.
+    #[cfg(test)]
+    pub(crate) fn from_inputs(devices: Vec<(Box<dyn ShareInput>, evdev::KeyCode)>) -> Self {
+        Self(
+            devices
+                .into_iter()
+                .map(|(input, key)| ShareDevice {
+                    input,
+                    key,
+                    down: false,
+                })
+                .collect(),
+        )
+    }
+}
+fn share_release(name: String) -> Input {
+    Input {
+        raw: Raw::Kind(Kind::Share(false)),
+        time: std::time::SystemTime::now(),
+        name,
+        dropped: false,
     }
 }
 /// Where the kernel lists LEDs; xone's controller lights are the `gip*` folders.
@@ -1331,3 +1414,202 @@ pub fn bluez_power(
 }
 /// Where the kernel lists its lights, under `/sys`: xone's controller light is one.
 pub const LIGHTS: &str = "class/leds";
+
+#[cfg(test)]
+mod share_read_tests {
+    use super::*;
+    use crate::{Control, Event, ReleaseType};
+    use std::cell::RefCell;
+    use std::collections::{HashSet, VecDeque};
+    use std::io::{Error, ErrorKind};
+    use std::rc::Rc;
+
+    type Replies = Rc<RefCell<VecDeque<std::io::Result<Vec<evdev::InputEvent>>>>>;
+
+    struct Script {
+        name: String,
+        replies: Replies,
+    }
+    impl ShareInput for Script {
+        fn name(&self) -> String {
+            self.name.clone()
+        }
+        fn fetch_events(&mut self) -> std::io::Result<Vec<evdev::InputEvent>> {
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Err(Error::from(ErrorKind::WouldBlock)))
+        }
+    }
+
+    fn key_event(down: i32) -> evdev::InputEvent {
+        evdev::InputEvent::new(evdev::EventType::KEY.0, evdev::KeyCode::KEY_RECORD.0, down)
+    }
+
+    fn script(
+        replies: Vec<std::io::Result<Vec<evdev::InputEvent>>>,
+    ) -> (Box<dyn ShareInput>, Replies) {
+        let replies = Rc::new(RefCell::new(replies.into()));
+        (
+            Box::new(Script {
+                name: "Xbox Wireless Controller".into(),
+                replies: replies.clone(),
+            }),
+            replies,
+        )
+    }
+
+    fn shares(into: &VecDeque<Input>) -> Vec<bool> {
+        into.iter()
+            .filter_map(|input| match input.raw {
+                Raw::Kind(Kind::Share(down)) => Some(down),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Share device that fails to read while Share is held must emit one release, then
+    /// stay gone: no second release on the next read.
+    #[test]
+    fn a_lost_share_device_releases_share_once_when_it_was_held() {
+        let (device, _) = script(vec![
+            Ok(vec![key_event(1)]),
+            Err(Error::from(ErrorKind::Other)),
+        ]);
+        let mut keys = ShareKeys::from_inputs(vec![(device, evdev::KeyCode::KEY_RECORD)]);
+        let mut into = VecDeque::new();
+        keys.read(&mut into);
+        assert_eq!(shares(&into), [true], "the press is read");
+        into.clear();
+        keys.read(&mut into);
+        assert_eq!(
+            shares(&into),
+            [false],
+            "losing the device while Share is held emits one release"
+        );
+        assert!(keys.0.is_empty(), "the failed device is dropped");
+        into.clear();
+        keys.read(&mut into);
+        assert!(
+            shares(&into).is_empty(),
+            "a dropped device emits no second release"
+        );
+    }
+
+    /// Share already up: dropping the device adds no release.
+    #[test]
+    fn a_lost_share_device_emits_nothing_when_share_was_already_up() {
+        let (device, _) = script(vec![
+            Ok(vec![key_event(1)]),
+            Ok(vec![key_event(0)]),
+            Err(Error::from(ErrorKind::Other)),
+        ]);
+        let mut keys = ShareKeys::from_inputs(vec![(device, evdev::KeyCode::KEY_RECORD)]);
+        let mut into = VecDeque::new();
+        keys.read(&mut into);
+        keys.read(&mut into);
+        assert_eq!(shares(&into), [true, false]);
+        into.clear();
+        keys.read(&mut into);
+        assert!(shares(&into).is_empty());
+        assert!(keys.0.is_empty());
+    }
+
+    /// WouldBlock is idle, not a lost device: a held Share stays held.
+    #[test]
+    fn would_block_keeps_a_held_share_device() {
+        let (device, replies) = script(vec![Ok(vec![key_event(1)])]);
+        let mut keys = ShareKeys::from_inputs(vec![(device, evdev::KeyCode::KEY_RECORD)]);
+        let mut into = VecDeque::new();
+        keys.read(&mut into);
+        assert_eq!(shares(&into), [true]);
+        into.clear();
+        replies
+            .borrow_mut()
+            .push_back(Err(Error::from(ErrorKind::WouldBlock)));
+        keys.read(&mut into);
+        assert!(shares(&into).is_empty());
+        assert_eq!(keys.0.len(), 1);
+    }
+
+    /// Interrupted is retried next read, not treated as a lost device.
+    #[test]
+    fn interrupted_keeps_a_held_share_device() {
+        let (device, replies) = script(vec![Ok(vec![key_event(1)])]);
+        let mut keys = ShareKeys::from_inputs(vec![(device, evdev::KeyCode::KEY_RECORD)]);
+        let mut into = VecDeque::new();
+        keys.read(&mut into);
+        into.clear();
+        replies
+            .borrow_mut()
+            .push_back(Err(Error::from(ErrorKind::Interrupted)));
+        keys.read(&mut into);
+        assert!(shares(&into).is_empty());
+        assert_eq!(keys.0.len(), 1);
+    }
+
+    /// Replacing the device list while Share is held releases it once.
+    #[test]
+    fn replacing_share_devices_releases_a_held_share_once() {
+        let (device, _) = script(vec![Ok(vec![key_event(1)])]);
+        let mut keys = ShareKeys::from_inputs(vec![(device, evdev::KeyCode::KEY_RECORD)]);
+        let mut into = VecDeque::new();
+        keys.read(&mut into);
+        into.clear();
+        keys.let_go(&mut into);
+        assert_eq!(shares(&into), [false]);
+        into.clear();
+        keys.let_go(&mut into);
+        assert!(shares(&into).is_empty(), "no duplicate release");
+    }
+
+    /// The queued release is a normal Share up: a seen press lets the mapping go.
+    #[test]
+    fn a_lost_held_share_becomes_a_release_the_keyboard_can_observe() {
+        let (device, _) = script(vec![
+            Ok(vec![key_event(1)]),
+            Err(Error::from(ErrorKind::Other)),
+        ]);
+        let mut keys = ShareKeys::from_inputs(vec![(device, evdev::KeyCode::KEY_RECORD)]);
+        let mut into = VecDeque::new();
+        keys.read(&mut into);
+        keys.read(&mut into);
+        let share = Control::button(SHARE);
+        let mut down = HashSet::new();
+        let mut seen = Vec::new();
+        for input in into {
+            if let Raw::Kind(kind) = input.raw {
+                seen.push(change(&mut down, kind, &input.name));
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                Some(Change::Event(Event::Press(share))),
+                Some(Change::Event(Event::Release(share, ReleaseType::ButtonUp))),
+            ]
+        );
+        assert!(down.is_empty());
+    }
+
+    /// One of two Share devices lost while the other still holds Share: no release yet.
+    #[test]
+    fn losing_an_idle_share_device_leaves_the_other_held() {
+        let (held, _) = script(vec![Ok(vec![key_event(1)]), Ok(vec![])]);
+        let (idle, _) = script(vec![Ok(vec![]), Err(Error::from(ErrorKind::Other))]);
+        let mut keys = ShareKeys::from_inputs(vec![
+            (held, evdev::KeyCode::KEY_RECORD),
+            (idle, evdev::KeyCode::KEY_RECORD),
+        ]);
+        let mut into = VecDeque::new();
+        keys.read(&mut into);
+        assert_eq!(shares(&into), [true]);
+        into.clear();
+        keys.read(&mut into);
+        assert!(shares(&into).is_empty());
+        assert_eq!(keys.0.len(), 1);
+        into.clear();
+        keys.let_go(&mut into);
+        assert_eq!(shares(&into), [false]);
+    }
+}
