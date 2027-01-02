@@ -9656,6 +9656,56 @@ fn a_combo_whose_first_press_has_an_old_stamp_fires_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Kernel stamps can run backwards while still looking valid. Two presses whose stamps
+/// are 80 ms apart must fire alone, even when the later report carries the earlier stamp.
+#[test]
+fn out_of_order_report_stamps_do_not_make_a_combo() {
+    use vibeconsole_core::key::Key as K;
+    let (dir, mut ui, _ran, _) = configure_session("out-of-order-stamps");
+    let path = dir.join("mappings.tsv");
+    let (x, y) = (Control::button(2), Control::button(3));
+    let combo = crate::gamepad::button_combo(x, y).unwrap();
+    let mut config = mappings::load_config(&path).unwrap();
+    for (button, key, behavior) in [(x, "F5", "hold"), (y, "F6", "tap"), (combo, "F7", "tap")] {
+        let mut mapping = Mapping::new(button, key, behavior).unwrap();
+        mapping.context = mappings::Context::xbox(1, 1);
+        config.mappings.push(mapping);
+    }
+    mappings::save_config(&path, &config).unwrap();
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    clock.advance(Duration::from_millis(10_000));
+    ui.tick().unwrap();
+
+    clock.advance(Duration::from_millis(80));
+    {
+        let pad = ui.gamepad.as_mut().unwrap();
+        pad.stand_in_button(x, true);
+        pad.stand_in_button(y, true);
+        pad.stand_in_older(Duration::from_millis(80));
+    }
+    ui.tick().unwrap();
+    clock.advance(Duration::from_millis(60));
+    ui.tick().unwrap();
+    {
+        let pad = ui.gamepad.as_mut().unwrap();
+        pad.stand_in_button(x, false);
+        pad.stand_in_button(y, false);
+    }
+    clock.advance(Duration::from_millis(200));
+    ui.tick().unwrap();
+    let sent = std::mem::take(&mut ui.output.as_mut().unwrap().recorded)
+        .into_iter()
+        .filter_map(|(key, down)| down.then_some(key))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sent,
+        [K::KEY_F6, K::KEY_F5],
+        "80 ms apart, later stamp older: solos in stamp order"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_combo_window_preserves_a_solo_double_tap_near_its_deadline() {
     use crate::gamepad::{Press, button_combo, with_press};
