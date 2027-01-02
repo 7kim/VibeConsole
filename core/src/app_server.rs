@@ -451,11 +451,32 @@ fn turn_events(
                 {
                     return;
                 }
-                // After a timeout with no bound id, an unseen start may be the old turn.
-                // Do not bind it and do not record it: the current turn's own start is also
-                // unseen, and recording either id would make that turn's completion look stale.
-                if turn.is_none() && shared.prior_open.load(Ordering::SeqCst) && id.is_some() {
-                    return;
+                // Idle after a timeout falls through: a late start owns the agent until it ends.
+                // During an id-less turn, record only the first unseen start and do not bind it.
+                if shared.running.load(Ordering::SeqCst)
+                    && turn.is_none()
+                    && shared.prior_open.load(Ordering::SeqCst)
+                    && let Some(id) = id.as_ref()
+                {
+                    let mut held = shared
+                        .held_start
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match held.as_deref() {
+                        None => {
+                            // First unseen start: record it, do not bind. It may be the old turn.
+                            remember_prior(&shared, id);
+                            *held = Some(id.clone());
+                            return;
+                        }
+                        Some(first) if first != id => {
+                            // A second unseen start is the current turn. The first stays recorded.
+                            *turn = Some(id.clone());
+                            remember_prior(&shared, id);
+                            drop(held);
+                        }
+                        Some(_) => return,
+                    }
                 }
                 native_completed = false;
                 tokens = None;
@@ -490,6 +511,10 @@ fn turn_events(
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
                 let _ = std::fs::remove_file(last_turn_path(&dir, &agent));
                 shared.prior_open.store(false, Ordering::SeqCst);
+                *shared
+                    .held_start
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
                 shared
                     .prior_ids
                     .lock()
@@ -511,6 +536,10 @@ fn turn_events(
                     && shared.running.load(Ordering::SeqCst)
                     && id.is_some_and(|id| prior_id(&shared, id))
                 {
+                    // Limit: one unseen start and its completion may be the old turn or the
+                    // current id-less turn. Ignoring that completion keeps a known-old end
+                    // from clearing the current prompt. The current turn still ends on a
+                    // completion with another id, with no id, or when the connection closes.
                     return;
                 }
                 // The caller hasn't processed the turn/start reply: keep this end until it does.
@@ -777,6 +806,10 @@ fn turn(
         if !began && !shared.began.load(Ordering::SeqCst) && turn.is_none() {
             shared.running.store(false, Ordering::SeqCst);
             shared.prior_open.store(true, Ordering::SeqCst);
+            *shared
+                .held_start
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
         } else {
             drop(turn);
             apply_held_completion(shared);
@@ -858,13 +891,34 @@ struct Shared {
     /// Every turn id seen on this session, so a late event cannot end the current prompt.
     prior_ids: Mutex<Vec<String>>,
     /// The previous prompt timed out without a bound turn id.
-    /// State rules:
-    /// - A reply's turn id is recorded when the reader receives it, before later notifications.
-    /// - A start or completion whose id was already seen is not the current id-less turn.
-    /// - After a timeout, an unseen start is not bound: it may be the old turn, and the
-    ///   current turn's own start is also unseen. The current turn still ends on its completion.
-    /// - An unseen completion id cannot be told from the current id-less turn's own end.
+    ///
+    /// State table. `seen` is every turn id recorded on this session. A reply's turn id is
+    /// recorded when the reader receives it, before later notifications. Codex may deliver
+    /// `turn/start`'s reply and `turn/started` in either order, so a start is not proof that
+    /// its reply already arrived.
+    ///
+    /// | State | Event | Result |
+    /// | idle, prior_open | start with unseen id | bind it, running; the late turn owns the agent |
+    /// | idle, prior_open | completion | stay idle; record the id |
+    /// | idle | late reply | record its turn id |
+    /// | running, id bound | start or completion with another id | ignore |
+    /// | running, id-less, prior_open | first unseen start | record the id, do not bind |
+    /// | running, id-less, prior_open | second unseen start | bind it as the current turn |
+    /// | running, id-less | completion of a seen id | ignore |
+    /// | running, id-less | completion of the first recorded start, no second start | ignore; see limit |
+    /// | running, id-less | completion of an unseen id, no start recorded | end the turn; see limit |
+    /// | running, reply has id | later old events | ignore |
+    ///
+    /// Limit: after a timeout, one unseen start and a completion of that same id look the
+    /// same whether they belong to the old turn or to the current id-less turn. The first
+    /// start is recorded and not bound, and its completion does not clear `running`, so a
+    /// known-old end cannot clear the current prompt. The current turn still ends on a
+    /// completion whose id was never that recorded start, on a completion with no id, or
+    /// when the connection closes. A second unseen start binds the current turn, and the
+    /// first start's id stays recorded so its later completion is ignored.
     prior_open: AtomicBool,
+    /// The first unseen `turn/started` id during an id-less turn after a timeout.
+    held_start: Mutex<Option<String>>,
     /// A `turn/completed` that arrived before the caller processed the `turn/start` reply.
     held_completion: Mutex<Option<Value>>,
     /// Where Live writes this agent's state, set when the reader starts.
@@ -2879,6 +2933,158 @@ mod tests {
         assert!(
             !shared.running.load(Ordering::SeqCst),
             "turn/completed: an unseen id is the only end an id-less turn can show"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An old start and its completion must not clear the next id-less turn.
+    #[test]
+    fn an_old_start_and_its_completion_do_not_clear_the_next_id_less_turn() {
+        let dir = folder("app-server-old-start-complete");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (_open, silent) = std::sync::mpsc::channel();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        let (mut to, reply) = answers(r#"{"id":7,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            7,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"uOld","status":"inProgress"}}}"#)
+                .unwrap(),
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uOld","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: an old start and its completion cleared the current id-less turn"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A late start after a timeout, while no prompt is in flight, still owns the agent.
+    #[test]
+    fn a_late_start_while_idle_keeps_the_agent_busy_until_it_ends() {
+        let dir = folder("app-server-late-start-idle");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (_open, silent) = std::sync::mpsc::channel();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"uOld","status":"inProgress"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/started: a late start while idle left the agent free"
+        );
+        let (mut to, reply) = answers(r#"{"id":7,"result":{}}"#);
+        let refused = turn(
+            &reply,
+            &mut to,
+            7,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "turn/start: a turn is running; nothing was sent"
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uOld","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(!shared.running.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// After a timeout, one unseen start and its completion cannot be told from the current
+    /// id-less turn's own start and completion. The chosen behavior keeps `running` set.
+    #[test]
+    fn one_unseen_start_and_its_completion_leave_an_id_less_turn_running() {
+        let dir = folder("app-server-one-start-complete");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (_open, silent) = std::sync::mpsc::channel();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        let (mut to, reply) = answers(r#"{"id":7,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            7,
+            "t-9",
+            &shared,
+            "again",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"uNow","status":"inProgress"}}}"#)
+                .unwrap(),
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uNow","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: the sole unseen start was treated as the current turn"
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"uEnd","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        assert!(
+            !shared.running.load(Ordering::SeqCst),
+            "turn/completed: a later unseen id must still be able to end the id-less turn"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
