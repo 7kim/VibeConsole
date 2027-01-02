@@ -444,11 +444,18 @@ pub fn orca_last_session_in(dir: &Path, pane: &str, kind: &str) -> Option<String
             let id = (name.strip_prefix("session-")).filter(|id| valid_session_id(id))?;
             let text = std::fs::read_to_string(entry.path()).ok()?;
             let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
-            (fields.len() == 5 && fields[2] == kind && fields[4] == pane).then_some(())?;
+            ((fields.len() == 5 || fields.len() == 6) && fields[2] == kind && fields[4] == pane)
+                .then_some(())?;
             // Review of ticket 268: a session whose process is gone (a crash left its file)
             // is never named; no process found (pid 0) is kept, as `sessions_in` keeps it.
+            // A start time, when the file has one, tells a reused PID from the old process.
             let pid = fields[1].parse::<u32>().ok()?;
-            (pid == 0 || process::exists(pid)).then_some(())?;
+            let started = match fields.get(5).copied().filter(|at| !at.is_empty()) {
+                None => None,
+                Some(at) => Some(at.parse::<u64>().ok()?),
+            };
+            (pid == 0 || (process::exists(pid) && process::same_start(pid, started)))
+                .then_some(())?;
             Some((entry.metadata().ok()?.modified().ok()?, id.to_owned()))
         })
         .max()
@@ -776,7 +783,12 @@ fn write_session(
     }
     std::fs::create_dir_all(dir)?;
     let kind = if kind.is_empty() { "-" } else { kind };
-    crate::actions::write_atomic(&file, &format!("{state}\t{pid}\t{kind}\t{cwd}\t{pane}\n"))
+    // The start time tells a later reuse of this PID from the process that reported.
+    let line = match (pid > 0).then(|| process::started(pid)).flatten() {
+        Some(started) => format!("{state}\t{pid}\t{kind}\t{cwd}\t{pane}\t{started}\n"),
+        None => format!("{state}\t{pid}\t{kind}\t{cwd}\t{pane}\n"),
+    };
+    crate::actions::write_atomic(&file, &line)
 }
 
 /// The agent process (`claude`, `codex`, `omp`) this hook runs under (Claude Code and Codex run hooks through a shell) and
@@ -1146,8 +1158,9 @@ pub(crate) fn orca_state(state: &str) -> Option<AgentState> {
     })
 }
 
-/// Recorded sessions, dropping those whose agent process is gone. v9 ticket 13: one whose process
-/// isn't known and whose report is older than `limit` is unknown.
+/// Recorded sessions, dropping those whose agent process is gone, including a PID Linux reused
+/// after a crash. v9 ticket 13: one whose process isn't known and whose report is older than
+/// `limit` is unknown.
 pub fn hook_sessions(limit: std::time::Duration) -> Vec<Session> {
     state_dir()
         .map(|d| sessions_in(&d, limit, process::exists))
@@ -1454,14 +1467,16 @@ fn sessions_in(
             continue;
         }
         let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        // `state pid kind cwd [pane]`; files from before v7 ticket 59 have no kind.
-        let mut fields = text.trim_end_matches('\n').splitn(5, '\t');
-        let (Some(state), Some(pid), Some(third)) = (fields.next(), fields.next(), fields.next())
+        // `state pid kind cwd [pane [started]]`; files from before v7 ticket 59 have no kind.
+        // `started` is the kernel start time, so a reused PID is not the old process.
+        let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
+        let (Some(&state), Some(&pid), Some(&third)) =
+            (fields.first(), fields.get(1), fields.get(2))
         else {
             let _ = std::fs::remove_file(entry.path());
             continue;
         };
-        let (kind, cwd) = match fields.next() {
+        let (kind, cwd) = match fields.get(3).copied() {
             Some(cwd) => (programs().find(|k| *k == third).unwrap_or(""), cwd),
             None => ("", third),
         };
@@ -1469,29 +1484,39 @@ fn sessions_in(
         let state = (state.parse().ok())
             .filter(|state| STATES.contains(state) && !codex_memory_job(kind, cwd));
         let pid = pid.parse::<u32>().ok();
+        // None: a start field that isn't a number. Older files have no start field.
+        let started = match fields.get(5).copied().filter(|at| !at.is_empty()) {
+            None => Some(None),
+            Some(at) => at.parse().ok().map(Some),
+        };
         // No process found (pid 0): nothing but its age tells a crashed one.
         let old = || {
             let at = entry.metadata().and_then(|m| m.modified());
             at.is_ok_and(|at| at.elapsed().unwrap_or_default() >= limit)
         };
-        match (state, pid) {
-            (Some(state), Some(pid)) if pid == 0 || alive(pid) => found.push(Session {
-                state: match pid == 0 && state != AgentState::Idle && old() {
-                    true => AgentState::StatusUnknown,
-                    false => state,
-                },
-                cwd: cwd.to_owned(),
-                kind,
-                pane: fields
-                    .next()
-                    .filter(|pane| valid_pane(pane))
-                    .map(str::to_owned),
-                id: (name.strip_prefix("session-"))
-                    .filter(|id| valid_session_id(id))
-                    .unwrap_or_default()
-                    .to_owned(),
-                said: Source::Hook.into(),
-            }),
+        match (state, pid, started) {
+            (Some(state), Some(pid), Some(started))
+                if pid == 0 || (alive(pid) && process::same_start(pid, started)) =>
+            {
+                found.push(Session {
+                    state: match pid == 0 && state != AgentState::Idle && old() {
+                        true => AgentState::StatusUnknown,
+                        false => state,
+                    },
+                    cwd: cwd.to_owned(),
+                    kind,
+                    pane: fields
+                        .get(4)
+                        .copied()
+                        .filter(|pane| valid_pane(pane))
+                        .map(str::to_owned),
+                    id: (name.strip_prefix("session-"))
+                        .filter(|id| valid_session_id(id))
+                        .unwrap_or_default()
+                        .to_owned(),
+                    said: Source::Hook.into(),
+                })
+            }
             _ => {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -5289,6 +5314,68 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crashed hook whose PID Linux reused must not keep its last state, and Orca must
+    /// not name that dead session. Older files that stored only the PID still count while
+    /// that PID exists. The writer records the process start time so a later reuse shows.
+    #[test]
+    fn a_reused_pid_does_not_keep_a_crashed_hook_session() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-pid-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let started = process::started(pid).expect("this process has a start time");
+        let reused = started.wrapping_add(1);
+        let pane = "tab:leaf";
+        let write = |id: &str, line: String| {
+            std::fs::write(dir.join(format!("session-{id}")), line).unwrap();
+        };
+        write(
+            "live-1",
+            format!("thinking\t{pid}\tclaude\t/work/live\t{pane}\t{started}\n"),
+        );
+        write(
+            "reused-2",
+            format!("needs-input\t{pid}\tclaude\t/work/dead\t{pane}\t{reused}\n"),
+        );
+        write("old-3", format!("finished\t{pid}\tclaude\t/work/old\t\n"));
+        // The reused file is newer, so a PID-only check would name it for Orca.
+        let newer = std::fs::File::options()
+            .write(true)
+            .open(dir.join("session-reused-2"))
+            .unwrap();
+        newer
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let mut found = sessions_in(&dir, std::time::Duration::MAX, process::exists);
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids = found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["live-1", "old-3"], "{ids:?}");
+        assert!(
+            !dir.join("session-reused-2").exists(),
+            "the reused session file is dropped"
+        );
+        assert_eq!(
+            orca_last_session_in(&dir, pane, "claude").as_deref(),
+            Some("live-1")
+        );
+        session_report_at(
+            &dir,
+            r#"{"session_id": "written-4", "cwd": "/work/live"}"#,
+            Thinking,
+            pid,
+            "claude",
+            Some(pane),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("session-written-4")).unwrap();
+        assert_eq!(
+            text,
+            format!("thinking\t{pid}\tclaude\t/work/live\t{pane}\t{started}\n")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Ticket 16: sessions outside tmux report by session_id and cwd, end on SessionEnd or
