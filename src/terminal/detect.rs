@@ -37,11 +37,22 @@ impl Terminal {
             return;
         }
         // The in-process save count cannot see config edits and replacements by another process.
+        // Identity and change time miss an in-place rewrite in the same timestamp tick; size
+        // misses a same-length edit. The bytes themselves are what Detect last read.
         let stamp = |path: &Path| {
             path.metadata()
-                .map(|file| {
+                .and_then(|file| {
+                    use std::hash::{Hash, Hasher};
                     use vibeconsole_core::system::files;
-                    (files::identity(&file), files::changed(&file))
+                    let bytes = std::fs::read(path)?;
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    bytes.hash(&mut hasher);
+                    Ok((
+                        files::identity(&file),
+                        files::changed(&file),
+                        file.len(),
+                        hasher.finish(),
+                    ))
                 })
                 .map_err(|error| error.kind())
         };
