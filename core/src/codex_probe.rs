@@ -161,6 +161,10 @@ pub(crate) fn call_or_cancel(
             }
             return Ok(message["result"].clone());
         }
+        // A reply to an earlier request (it arrived after that call gave up).
+        if message.get("id").is_some() && message.get("method").is_none() {
+            continue;
+        }
         note(&message, tokens, method)?;
     }
 }

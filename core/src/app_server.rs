@@ -422,10 +422,20 @@ fn turn_events(
                 state
             }
             Some("turn/started") => {
+                let id = message["params"]["turn"]["id"]
+                    .as_str()
+                    .filter(|id| valid_thread(id))
+                    .map(str::to_owned);
+                if let (Some(current), Some(id)) = (turn.as_ref(), id.as_ref())
+                    && current != id
+                {
+                    return;
+                }
                 native_completed = false;
                 tokens = None;
-                let id = message["params"]["turn"]["id"].as_str();
-                *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
+                *turn = id;
+                shared.began.store(true, Ordering::SeqCst);
+                shared.awaiting_started.store(false, Ordering::SeqCst);
                 // A late start after a timed-out turn/start still owns the agent until it ends.
                 shared.running.store(true, Ordering::SeqCst);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
@@ -437,6 +447,8 @@ fn turn_events(
                     route.remove();
                 }
                 shared.running.store(false, Ordering::SeqCst);
+                shared.began.store(false, Ordering::SeqCst);
+                shared.awaiting_started.store(false, Ordering::SeqCst);
                 *turn = None;
                 pending.clear();
                 let _ = std::fs::remove_file(&waiting);
@@ -447,9 +459,23 @@ fn turn_events(
                 return;
             }
             Some("turn/completed") => {
+                let id = message["params"]["turn"]["id"]
+                    .as_str()
+                    .filter(|id| valid_thread(id));
+                if let (Some(current), Some(id)) = (turn.as_deref(), id)
+                    && current != id
+                {
+                    return;
+                }
+                // A new prompt is waiting for its own start: this end belongs to the last turn.
+                if turn.is_none() && shared.awaiting_started.load(Ordering::SeqCst) {
+                    return;
+                }
                 hook_state = AgentState::Idle;
                 native_completed = true;
                 shared.running.store(false, Ordering::SeqCst);
+                shared.began.store(false, Ordering::SeqCst);
+                shared.awaiting_started.store(false, Ordering::SeqCst);
                 *turn = None;
                 pending.clear();
                 let _ = std::fs::remove_file(&waiting);
@@ -502,23 +528,24 @@ const STARTED_GRACE: Duration = Duration::from_secs(2);
 fn turn_began(shared: &Shared, grace: Duration) -> bool {
     let since = Instant::now();
     loop {
-        if shared
+        if started(shared) {
+            return true;
+        }
+        if shared.closed.load(Ordering::SeqCst) || since.elapsed() >= grace {
+            return started(shared);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The current prompt's turn has started: a valid id, or a start with none.
+fn started(shared: &Shared) -> bool {
+    shared.began.load(Ordering::SeqCst)
+        || shared
             .turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
-        {
-            return true;
-        }
-        if shared.closed.load(Ordering::SeqCst) || since.elapsed() >= grace {
-            return shared
-                .turn
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some();
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// Sends `text` as a `turn/start` on `thread` and waits for its reply; refused while a turn
@@ -537,6 +564,8 @@ fn turn(
     if shared.running.swap(true, Ordering::SeqCst) {
         return Err("turn/start: a turn is running; nothing was sent".into());
     }
+    shared.began.store(false, Ordering::SeqCst);
+    shared.awaiting_started.store(true, Ordering::SeqCst);
     // A reply that came after its call gave up.
     while from.try_recv().is_ok() {}
     let params = json!({"threadId": thread, "input": [{"type": "text", "text": text}]});
@@ -549,17 +578,27 @@ fn turn(
         &mut Tokens::default(),
         limit,
     );
+    if let Ok(reply) = &sent
+        && let Some(turn_id) = reply["turn"]["id"].as_str().filter(|id| valid_thread(id))
+    {
+        *shared.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn_id.to_owned());
+    }
     // No reply in time: keep `running` only if the turn started; otherwise a later prompt
     // would fail "a turn is running" until the server exits.
     if sent
         .as_ref()
         .is_err_and(|e| e.to_string().contains(": no reply in "))
     {
-        if !turn_began(shared, grace) {
+        let began = turn_began(shared, grace);
+        let turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if !began && !shared.began.load(Ordering::SeqCst) && turn.is_none() {
             shared.running.store(false, Ordering::SeqCst);
+            shared.awaiting_started.store(false, Ordering::SeqCst);
         }
     } else if sent.is_err() {
         shared.running.store(false, Ordering::SeqCst);
+        shared.awaiting_started.store(false, Ordering::SeqCst);
+        shared.began.store(false, Ordering::SeqCst);
     }
     sent.map(drop)
 }
@@ -620,7 +659,11 @@ struct Shared {
     hook: Option<HookRoute>,
     /// A turn was sent and hasn't ended.
     running: AtomicBool,
-    /// The running turn's id, from `turn/started`.
+    /// `turn/started` arrived for the prompt now in flight, even with no valid turn id.
+    began: AtomicBool,
+    /// A prompt was sent and its `turn/started` hasn't arrived.
+    awaiting_started: AtomicBool,
+    /// The running turn's id, from `turn/started` or the `turn/start` reply.
     turn: Mutex<Option<String>>,
     /// Ticket 145: the server request left open for Codex's terminal: its id and method.
     pending: Mutex<Pending>,
@@ -1894,6 +1937,173 @@ mod tests {
             "turn/start: a turn is running; nothing was sent"
         );
         assert!(second.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A late reply to a timed-out turn/start must not fail the next prompt after that
+    /// prompt was already sent.
+    #[test]
+    fn a_late_reply_during_the_next_prompt_is_skipped() {
+        for late in [
+            r#"{"id":6,"result":{"turn":{"id":"u1","status":"inProgress"}}}"#,
+            r#"{"id":6,"error":{"code":-32600,"message":"late"}}"#,
+        ] {
+            let shared = Arc::new(Shared::default());
+            let (tx, from) = std::sync::mpsc::channel();
+            let quick = Duration::from_millis(40);
+            let failed =
+                turn(&from, &mut Vec::new(), 6, "t-9", &shared, "x", quick, quick).unwrap_err();
+            assert_eq!(failed.to_string(), "turn/start: no reply in 0.04 s");
+
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            struct Flag(Arc<Mutex<Vec<u8>>>);
+            impl Write for Flag {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let seen = sent.clone();
+            let reply = tx.clone();
+            let late = late.to_owned();
+            let waiter = std::thread::spawn(move || {
+                let since = Instant::now();
+                while seen.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                reply.send(Ok(late)).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                reply
+                    .send(Ok(r#"{"id":7,"result":{}}"#.to_owned()))
+                    .unwrap();
+            });
+            turn(
+                &from,
+                &mut Flag(sent),
+                7,
+                "t-9",
+                &shared,
+                "again",
+                Duration::from_millis(500),
+                STARTED_GRACE,
+            )
+            .unwrap_or_else(|e| {
+                panic!("turn/start: a late reply to the timed-out prompt failed the next one: {e}")
+            });
+            waiter.join().unwrap();
+        }
+    }
+
+    /// An old turn's completion must not clear `running` while a new prompt is pending.
+    #[test]
+    fn an_old_turns_completion_does_not_clear_a_pending_prompt() {
+        let dir = folder("app-server-old-complete");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"u1","status":"inProgress"}}}"#)
+                .unwrap(),
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        let (tx, from) = std::sync::mpsc::channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        struct Flag(Arc<Mutex<Vec<u8>>>);
+        impl Write for Flag {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let seen = sent.clone();
+        let reply = tx.clone();
+        let waiter = std::thread::spawn(move || {
+            let since = Instant::now();
+            while seen.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            reply
+                .send(Ok(r#"{"id":7,"result":{}}"#.to_owned()))
+                .unwrap();
+        });
+        let pending = shared.clone();
+        let notify_dir = dir.clone();
+        let notify = std::thread::spawn(move || {
+            let since = Instant::now();
+            while !pending.running.load(Ordering::SeqCst)
+                && since.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            let mut events = turn_events(notify_dir, "cx".into(), pending.clone());
+            events(
+                kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                    .unwrap(),
+            );
+            pending.running.load(Ordering::SeqCst)
+        });
+        turn(
+            &from,
+            &mut Flag(sent),
+            7,
+            "t-9",
+            &shared,
+            "again",
+            Duration::from_millis(500),
+            STARTED_GRACE,
+        )
+        .unwrap();
+        waiter.join().unwrap();
+        assert!(
+            notify.join().unwrap(),
+            "turn/completed: an old turn cleared running while the next prompt was pending"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A `turn/started` with a missing or invalid id still owns the agent after a timeout.
+    #[test]
+    fn a_started_turn_without_a_valid_id_keeps_running_after_timeout() {
+        let dir = folder("app-server-started-no-id");
+        let shared = Arc::new(Shared::default());
+        let started = shared.clone();
+        let started_dir = dir.clone();
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut events = turn_events(started_dir, "cx".into(), started);
+            events(
+                kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"status":"inProgress"}}}"#)
+                    .unwrap(),
+            );
+        });
+        let (_open, silent) = std::sync::mpsc::channel();
+        let failed = turn(
+            &silent,
+            &mut Vec::new(),
+            6,
+            "t-9",
+            &shared,
+            "x",
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        starter.join().unwrap();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/started: a start with no valid id still keeps the turn running"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
