@@ -1173,12 +1173,24 @@ fn read_message(from: &mut impl Read, out: &Mutex<UnixStream>) -> io::Result<Opt
             127 => {
                 let mut n = [0; 8];
                 from.read_exact(&mut n)?;
-                u64::from_be_bytes(n)
+                let len = u64::from_be_bytes(n);
+                // RFC 6455 §5.2: the most significant bit of a 64-bit length MUST be 0.
+                if len >> 63 != 0 {
+                    return Err(io::Error::other(
+                        "read websocket frame: a 64-bit length with the top bit set",
+                    ));
+                }
+                len
             }
             n => u64::from(n),
         };
-        if len + text.len() as u64 > MOST {
-            return Err(io::Error::other("a message over 64 MiB"));
+        if len
+            .checked_add(text.len() as u64)
+            .is_none_or(|total| total > MOST)
+        {
+            return Err(io::Error::other(
+                "read websocket frame: a message over 64 MiB",
+            ));
         }
         let mut mask = [0; 4];
         if head[1] & 0x80 != 0 {
@@ -1352,6 +1364,39 @@ mod tests {
             .collect();
         assert_eq!(methods, ["initialize", "initialized", "thread/start"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A continuation whose 64-bit length is `u64::MAX` used to overflow `len + text.len()`:
+    /// debug panicked and killed the reader; release wrapped, passed the 64 MiB check, and
+    /// tried a huge allocation. RFC 6455 requires that length's top bit to be 0. The reader
+    /// refuses it with an error that names the stage.
+    #[test]
+    fn a_64_bit_websocket_length_near_max_is_refused_naming_the_stage() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let out = Mutex::new(client);
+        let mut first = frame(0x1, b"{", false);
+        first[0] &= 0x7f; // not the last fragment, so `text` is non-empty
+        let mut bytes = first;
+        bytes.push(0x80); // FIN, continuation
+        bytes.push(127); // 64-bit length, unmasked as the server sends
+        bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        let error = read_message(&mut io::Cursor::new(bytes), &out)
+            .expect_err("a length near u64::MAX is refused");
+        assert_eq!(
+            error.to_string(),
+            "read websocket frame: a 64-bit length with the top bit set"
+        );
+
+        // A first frame whose 64-bit length has the top bit set is refused the same way.
+        let mut top = vec![0x81, 127];
+        top.extend_from_slice(&(1u64 << 63).to_be_bytes());
+        let error = read_message(&mut io::Cursor::new(top), &out)
+            .expect_err("a 64-bit length with the top bit set is refused");
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "read websocket frame: a 64-bit length with the top bit set"
+        );
     }
 
     /// The `start codex app-server` stage, without real Codex: a program that can't start, or
