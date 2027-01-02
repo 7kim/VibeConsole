@@ -350,6 +350,8 @@ fn turn_events(
     agent: String,
     shared: Arc<Shared>,
 ) -> impl FnMut(Value) + Send + 'static {
+    *shared.live.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((dir.clone(), agent.clone()));
     // The thread's token total since this turn started; None until a tokenUsage reports it.
     let mut tokens = None;
     let mut hook_state = AgentState::Idle;
@@ -397,6 +399,7 @@ fn turn_events(
             }
             Some("thread/tokenUsage/updated") => {
                 tokens = message["params"]["tokenUsage"]["total"]["totalTokens"].as_u64();
+                *shared.tokens.lock().unwrap_or_else(PoisonError::into_inner) = tokens;
                 return;
             }
             Some(HOOK) => {
@@ -431,14 +434,21 @@ fn turn_events(
                 {
                     return;
                 }
+                if turn.is_none()
+                    && shared.running.load(Ordering::SeqCst)
+                    && id.as_ref().is_some_and(|id| prior_id(&shared, id))
+                {
+                    return;
+                }
                 native_completed = false;
                 tokens = None;
+                *shared.tokens.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 // Keep the id from the turn/start reply when this start has none.
-                if id.is_some() {
-                    *turn = id;
+                if let Some(id) = id {
+                    remember_prior(&shared, &id);
+                    *turn = Some(id);
                 }
                 shared.began.store(true, Ordering::SeqCst);
-                shared.awaiting_started.store(false, Ordering::SeqCst);
                 // A late start after a timed-out turn/start still owns the agent until it ends.
                 shared.running.store(true, Ordering::SeqCst);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
@@ -451,7 +461,11 @@ fn turn_events(
                 }
                 shared.running.store(false, Ordering::SeqCst);
                 shared.began.store(false, Ordering::SeqCst);
-                shared.awaiting_started.store(false, Ordering::SeqCst);
+                shared.awaiting_reply.store(false, Ordering::SeqCst);
+                *shared
+                    .held_completion
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
                 *turn = None;
                 pending.clear();
                 let _ = std::fs::remove_file(&waiting);
@@ -470,33 +484,27 @@ fn turn_events(
                 {
                     return;
                 }
-                // A new prompt is waiting for its own start: this end belongs to the last turn.
-                if turn.is_none() && shared.awaiting_started.load(Ordering::SeqCst) {
-                    return;
-                }
                 if turn.is_none()
                     && shared.running.load(Ordering::SeqCst)
-                    && id.is_some_and(|id| {
-                        shared
-                            .last_finished
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .as_deref()
-                            == Some(id)
-                    })
+                    && id.is_some_and(|id| prior_id(&shared, id))
                 {
+                    return;
+                }
+                // The caller hasn't processed the turn/start reply: keep this end until it does.
+                if shared.awaiting_reply.load(Ordering::SeqCst) {
+                    *shared
+                        .held_completion
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(message.clone());
                     return;
                 }
                 hook_state = AgentState::Idle;
                 native_completed = true;
                 shared.running.store(false, Ordering::SeqCst);
                 shared.began.store(false, Ordering::SeqCst);
-                shared.awaiting_started.store(false, Ordering::SeqCst);
+                shared.awaiting_reply.store(false, Ordering::SeqCst);
                 if let Some(id) = id {
-                    *shared
-                        .last_finished
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(id.to_owned());
+                    remember_prior(&shared, id);
                 }
                 *turn = None;
                 pending.clear();
@@ -570,6 +578,102 @@ fn started(shared: &Shared) -> bool {
             .is_some()
 }
 
+const PRIOR_IDS: usize = 32;
+
+fn prior_id(shared: &Shared, id: &str) -> bool {
+    shared
+        .prior_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|seen| seen == id)
+}
+
+fn remember_prior(shared: &Shared, id: &str) {
+    let mut ids = shared
+        .prior_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if ids.iter().any(|seen| seen == id) {
+        return;
+    }
+    if ids.len() == PRIOR_IDS {
+        ids.remove(0);
+    }
+    ids.push(id.to_owned());
+}
+
+/// Apply a `turn/completed` that arrived before the caller processed the `turn/start` reply.
+fn apply_held_completion(shared: &Shared) {
+    let mut turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(message) = shared
+        .held_completion
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    let id = message["params"]["turn"]["id"]
+        .as_str()
+        .filter(|id| valid_thread(id));
+    if let (Some(current), Some(id)) = (turn.as_deref(), id)
+        && current != id
+    {
+        return;
+    }
+    if turn.is_none() && id.is_some_and(|id| prior_id(shared, id)) {
+        return;
+    }
+    shared.running.store(false, Ordering::SeqCst);
+    shared.began.store(false, Ordering::SeqCst);
+    if let Some(id) = id {
+        remember_prior(shared, id);
+    }
+    *turn = None;
+    drop(turn);
+    let Some((dir, agent)) = shared
+        .live
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
+        return;
+    };
+    let tokens = *shared.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+    let word = |n: Option<u64>| n.map_or("?".into(), |n| n.to_string());
+    let ms = message["params"]["turn"]["durationMs"].as_u64();
+    let numbers = format!("{} {}\n", word(tokens), word(ms));
+    if let Err(e) = crate::actions::write_atomic(&last_turn_path(&dir, &agent), &numbers) {
+        crate::note(format_args!(
+            "app-server agent {agent}: turn/completed: its tokens and duration: {e}"
+        ));
+    }
+    let state = match message["params"]["turn"]["status"].as_str() {
+        Some("completed") => AgentState::Finished,
+        Some("failed") => {
+            let marked = crate::actions::write_atomic(&failed_path(&dir, &agent), "failed\n");
+            if let Err(e) = marked {
+                crate::note(format_args!(
+                    "app-server agent {agent}: {TURN_FAILED}; not shown on Live: {e}"
+                ));
+            }
+            AgentState::Idle
+        }
+        Some("interrupted") => AgentState::Idle,
+        status => {
+            crate::note(format_args!(
+                "app-server agent {agent}: turn/completed: the turn ended {}",
+                status.unwrap_or("without a status")
+            ));
+            AgentState::Idle
+        }
+    };
+    if let Err(e) = crate::status::write_in(&dir, &agent, state) {
+        crate::note(format_args!("app-server agent {agent}: state {state}: {e}"));
+    }
+}
+
 /// Sends `text` as a `turn/start` on `thread` and waits for its reply; refused while a turn
 /// runs (nothing sent).
 #[allow(clippy::too_many_arguments)]
@@ -587,7 +691,17 @@ fn turn(
         return Err("turn/start: a turn is running; nothing was sent".into());
     }
     shared.began.store(false, Ordering::SeqCst);
-    shared.awaiting_started.store(true, Ordering::SeqCst);
+    shared.awaiting_reply.store(true, Ordering::SeqCst);
+    *shared
+        .held_completion
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    {
+        let mut turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = turn.take() {
+            remember_prior(shared, &id);
+        }
+    }
     // A reply that came after its call gave up.
     while from.try_recv().is_ok() {}
     let params = json!({"threadId": thread, "input": [{"type": "text", "text": text}]});
@@ -602,12 +716,14 @@ fn turn(
     );
     if let Ok(reply) = &sent {
         if let Some(turn_id) = reply["turn"]["id"].as_str().filter(|id| valid_thread(id)) {
+            remember_prior(shared, turn_id);
             *shared.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn_id.to_owned());
         } else {
             // Codex accepted the turn; a missing id must not leave the prompt waiting forever.
             shared.began.store(true, Ordering::SeqCst);
-            shared.awaiting_started.store(false, Ordering::SeqCst);
         }
+        shared.awaiting_reply.store(false, Ordering::SeqCst);
+        apply_held_completion(shared);
     }
     // No reply in time: keep `running` only if the turn started; otherwise a later prompt
     // would fail "a turn is running" until the server exits.
@@ -619,12 +735,19 @@ fn turn(
         let turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
         if !began && !shared.began.load(Ordering::SeqCst) && turn.is_none() {
             shared.running.store(false, Ordering::SeqCst);
-            shared.awaiting_started.store(false, Ordering::SeqCst);
+        } else {
+            drop(turn);
+            apply_held_completion(shared);
         }
+        shared.awaiting_reply.store(false, Ordering::SeqCst);
     } else if sent.is_err() {
         shared.running.store(false, Ordering::SeqCst);
-        shared.awaiting_started.store(false, Ordering::SeqCst);
+        shared.awaiting_reply.store(false, Ordering::SeqCst);
         shared.began.store(false, Ordering::SeqCst);
+        *shared
+            .held_completion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
     sent.map(drop)
 }
@@ -687,12 +810,18 @@ struct Shared {
     running: AtomicBool,
     /// `turn/started` arrived for the prompt now in flight, even with no valid turn id.
     began: AtomicBool,
-    /// A prompt was sent and its `turn/started` hasn't arrived.
-    awaiting_started: AtomicBool,
+    /// A prompt was sent and the caller hasn't processed its `turn/start` reply.
+    awaiting_reply: AtomicBool,
     /// The running turn's id, from `turn/started` or the `turn/start` reply.
     turn: Mutex<Option<String>>,
-    /// The last turn id that completed, so a late end cannot clear a later turn with no id.
-    last_finished: Mutex<Option<String>>,
+    /// Turn ids that belonged to earlier prompts, so a late event cannot end the current one.
+    prior_ids: Mutex<Vec<String>>,
+    /// A `turn/completed` that arrived before the caller processed the `turn/start` reply.
+    held_completion: Mutex<Option<Value>>,
+    /// Where Live writes this agent's state, set when the reader starts.
+    live: Mutex<Option<(PathBuf, String)>>,
+    /// The thread token total seen for the current turn.
+    tokens: Mutex<Option<u64>>,
     /// Ticket 145: the server request left open for Codex's terminal: its id and method.
     pending: Mutex<Pending>,
     /// The reader ended (the server exited or the connection broke); nothing more is written.
@@ -2210,6 +2339,104 @@ mod tests {
             STARTED_GRACE,
         )
         .expect("turn/start: a reply with no turn id cannot refuse the next prompt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// While the current turn has no id, a completion from any earlier turn must not clear it.
+    #[test]
+    fn a_stale_completion_from_an_older_turn_does_not_clear_an_id_less_turn() {
+        let dir = folder("app-server-stale-older");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let notice = |method: &str, id: &str, status: &str| {
+            kept(&format!(
+                r#"{{"method":"{method}","params":{{"threadId":"t-9","turn":{{"id":"{id}","status":"{status}"}}}}}}"#
+            ))
+            .unwrap()
+        };
+        events(notice("turn/started", "u1", "inProgress"));
+        events(notice("turn/completed", "u1", "completed"));
+        events(notice("turn/started", "u2", "inProgress"));
+        events(notice("turn/completed", "u2", "completed"));
+        let (mut to, reply) = answers(r#"{"id":3,"result":{}}"#);
+        turn(
+            &reply,
+            &mut to,
+            3,
+            "t-9",
+            &shared,
+            "go",
+            LIMIT,
+            STARTED_GRACE,
+        )
+        .unwrap();
+        events(notice("turn/completed", "u1", "completed"));
+        assert!(
+            shared.running.load(Ordering::SeqCst),
+            "turn/completed: a stale end from an older turn cleared the current id-less turn"
+        );
+        events(notice("turn/completed", "u3", "completed"));
+        assert!(
+            !shared.running.load(Ordering::SeqCst),
+            "turn/completed: the current id-less turn's own end must clear running"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A completion that arrives before the caller processes an id-less turn/start reply
+    /// must still end the turn once that reply lands.
+    #[test]
+    fn a_completion_before_an_id_less_reply_is_applied_when_the_reply_lands() {
+        let dir = folder("app-server-complete-before-reply");
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (tx, from) = std::sync::mpsc::channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        struct Flag(Arc<Mutex<Vec<u8>>>);
+        impl Write for Flag {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let seen = sent.clone();
+        let waiter = std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                turn(
+                    &from,
+                    &mut Flag(seen),
+                    3,
+                    "t-9",
+                    &shared,
+                    "go",
+                    LIMIT,
+                    STARTED_GRACE,
+                )
+                .map_err(|e| e.to_string())
+            }
+        });
+        let since = Instant::now();
+        while sent.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !sent.lock().unwrap().is_empty(),
+            "turn/start: the prompt was not sent"
+        );
+        events(
+            kept(r#"{"method":"turn/completed","params":{"threadId":"t-9","turn":{"id":"u1","status":"completed"}}}"#)
+                .unwrap(),
+        );
+        tx.send(Ok(r#"{"id":3,"result":{}}"#.to_owned())).unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(
+            !shared.running.load(Ordering::SeqCst),
+            "turn/completed: a completion before the id-less reply left the agent stuck running"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
