@@ -117,11 +117,20 @@ pub fn caps_lock(leds: &Path, options: Option<&str>) -> Result<Option<bool>> {
         }
         on = Some(lit);
     }
-    let why = match (options, SHIFT_CHANGED.iter().find(|name| set(name))) {
-        _ if on != Some(true) => return Ok(on),
-        (Some(_), None) => return Ok(on),
-        (None, _) => "the keyboard's xkb options couldn't be read".to_owned(),
-        (_, Some(name)) => format!("the xkb option {name} changes what Shift does then"),
+    on.map(|on| caps_lock_for_typing(on, options)).transpose()
+}
+
+/// Check whether Shift can compensate for a known Caps Lock state.
+pub fn caps_lock_for_typing(on: bool, options: Option<&str>) -> Result<bool> {
+    if !on {
+        return Ok(false);
+    }
+    let why = match options.filter(|o| o.contains('[')) {
+        Some(options) => match quoted(options).find(|option| SHIFT_CHANGED.contains(option)) {
+            None => return Ok(true),
+            Some(name) => format!("the xkb option {name} changes what Shift does then"),
+        },
+        None => "the keyboard's xkb options couldn't be read".to_owned(),
     };
     Err(format!("keyboard output: Caps Lock is on and {why}, so the case could be wrong; turn Caps Lock off and press again").into())
 }

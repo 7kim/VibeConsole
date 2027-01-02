@@ -1,5 +1,6 @@
 // VibeConsole window control: GNOME Shell can minimize, close and raise any app's windows;
 // a Wayland client cannot. Launcher pads ask through this session-bus service.
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
@@ -15,6 +16,9 @@ const IFACE = `<node>
     </method>
     <method name="Focused">
       <arg type="s" direction="out" name="app"/>
+    </method>
+    <method name="CapsLock">
+      <arg type="b" direction="out" name="enabled"/>
     </method>
     <method name="FocusedTitle">
       <arg type="s" direction="out" name="title"/>
@@ -163,6 +167,10 @@ class Windows {
     Focused() {
         const app = Shell.WindowTracker.get_default().focus_app;
         return app?.get_id() ?? '';
+    }
+
+    CapsLock() {
+        return Clutter.get_default_backend().get_default_seat().get_keymap().get_caps_lock_state();
     }
 
     // v7.7 ticket 208: the focused window's title, so VibeConsole can tell its own terminal

@@ -3753,8 +3753,9 @@ mod tests {
         // What install writes carries the version and the methods (v7.9 ticket 248: 3, with
         // ActivateTitle; ticket 249: 4, with the FocusChanged signal).
         // Ticket 333: 5, with CatchKeys. Version 6: Apply count, so a focused app's windows
-        // can be counted without restore.
-        assert!(EXTENSION_FILES[0].1.contains("\"version\": 6"));
+        // can be counted without restore. Version 7: Caps Lock state without keyboard LEDs.
+        assert!(EXTENSION_FILES[0].1.contains("\"version\": 7"));
+        assert!(EXTENSION_FILES[1].1.contains("<method name=\"CapsLock\">"));
         assert!(EXTENSION_FILES[1].1.contains("<method name=\"CatchKeys\">"));
         assert!(EXTENSION_FILES[1].1.contains("action !== 'count'"));
         let never =
