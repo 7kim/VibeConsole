@@ -116,12 +116,25 @@ fn clear_stale_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Binds `path` and makes the socket owner-only before it is reachable at that name.
-fn bind_owner_only(path: &Path) -> Result<UnixListener> {
-    let listener = UnixListener::bind(path).map_err(|e| format!("control socket: bind: {e}"))?;
-    if let Err(e) = files::make_owner_only(path) {
-        let _ = fs::remove_file(path);
-        return Err(format!("control socket: permissions: {e}").into());
+/// Binds `path` so that name is owner-only from the moment it exists.
+/// The listener is bound under `.{filename}`, chmodded to `0600`, then renamed to `path`.
+pub(crate) fn bind_published(path: &Path, stage: &str) -> Result<UnixListener> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{stage}: invalid socket path"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{stage}: invalid socket path"))?;
+    let pending = dir.join(format!(".{name}"));
+    let listener = UnixListener::bind(&pending).map_err(|e| format!("{stage}: bind: {e}"))?;
+    if let Err(e) = files::make_owner_only(&pending) {
+        let _ = fs::remove_file(&pending);
+        return Err(format!("{stage}: permissions: {e}").into());
+    }
+    if let Err(e) = fs::rename(&pending, path) {
+        let _ = fs::remove_file(&pending);
+        return Err(format!("{stage}: {e}").into());
     }
     Ok(listener)
 }
@@ -135,11 +148,7 @@ impl Server {
         // with the umask-dependent mode `bind` gives a new Unix socket.
         let pending = dir.join(".control.sock");
         clear_stale_socket(&pending)?;
-        let listener = bind_owner_only(&pending)?;
-        if let Err(e) = fs::rename(&pending, &path) {
-            let _ = fs::remove_file(&pending);
-            return Err(format!("control socket: {e}").into());
-        }
+        let listener = bind_published(&path, "control socket")?;
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) => {
