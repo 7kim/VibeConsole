@@ -63,7 +63,7 @@ pub struct Server {
     refusing: Option<&'static str>,
 }
 
-/// Makes sure the runtime folder `dir` is there and only this user can write to it.
+/// Makes sure the runtime folder `dir` is there and only this user can enter it.
 pub fn private_dir(dir: &Path) -> Result<()> {
     let runtime = dir
         .parent()
@@ -76,36 +76,77 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     match files::owner_only_dir(&mut DirBuilder::new()).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(format!("VibeConsole runtime directory: {e}").into()),
     }
-    let meta = fs::symlink_metadata(dir)?;
+    let meta =
+        fs::symlink_metadata(dir).map_err(|e| format!("VibeConsole runtime directory: {e}"))?;
     if !meta.is_dir() || !files::only_i_write(&meta) {
         return Err(
             "VibeConsole runtime directory must be owned and writable only by this user".into(),
         );
     }
+    // 0755 is writable only by this user, but other local users can still enter it.
+    if !files::is_private(&meta) {
+        files::make_dir_owner_only(dir)
+            .map_err(|e| format!("VibeConsole runtime directory: {e}"))?;
+        let meta =
+            fs::symlink_metadata(dir).map_err(|e| format!("VibeConsole runtime directory: {e}"))?;
+        if !meta.is_dir() || !files::is_private(&meta) {
+            return Err(
+                "VibeConsole runtime directory must be private and owned by this user".into(),
+            );
+        }
+    }
     Ok(())
+}
+
+/// Removes a leftover owned socket, or refuses a path that is live or not ours.
+fn clear_stale_socket(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if files::is_socket(&meta) && files::is_mine(&meta) => {
+            match UnixStream::connect(path) {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path)?,
+                _ => return Err("control.sock is already in use".into()),
+            }
+        }
+        Ok(_) => return Err("control.sock exists and is not an owned socket".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Binds `path` and makes the socket owner-only before it is reachable at that name.
+fn bind_owner_only(path: &Path) -> Result<UnixListener> {
+    let listener = UnixListener::bind(path).map_err(|e| format!("control socket: bind: {e}"))?;
+    if let Err(e) = files::make_owner_only(path) {
+        let _ = fs::remove_file(path);
+        return Err(format!("control socket: permissions: {e}").into());
+    }
+    Ok(listener)
 }
 
 impl Server {
     pub fn bind(dir: &Path) -> Result<Self> {
         private_dir(dir)?;
         let path = dir.join("control.sock");
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if files::is_socket(&meta) && files::is_mine(&meta) => {
-                match UnixStream::connect(&path) {
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                        fs::remove_file(&path)?
-                    }
-                    _ => return Err("control.sock is already in use".into()),
-                }
-            }
-            Ok(_) => return Err("control.sock exists and is not an owned socket".into()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        clear_stale_socket(&path)?;
+        // Bind under a private name, chmod, then rename so `control.sock` never appears
+        // with the umask-dependent mode `bind` gives a new Unix socket.
+        let pending = dir.join(".control.sock");
+        clear_stale_socket(&pending)?;
+        let listener = bind_owner_only(&pending)?;
+        if let Err(e) = fs::rename(&pending, &path) {
+            let _ = fs::remove_file(&pending);
+            return Err(format!("control socket: {e}").into());
         }
-        let listener = UnixListener::bind(&path)?;
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                return Err(format!("control socket: {e}").into());
+            }
+        };
         let server = Self {
             path,
             identity: files::identity(&meta),
@@ -114,7 +155,6 @@ impl Server {
             requests: VecDeque::new(),
             refusing: None,
         };
-        files::make_owner_only(&server.path)?;
         server.listener.set_nonblocking(true)?;
         Ok(server)
     }
@@ -227,5 +267,73 @@ impl Drop for Server {
         if fs::symlink_metadata(&self.path).is_ok_and(|m| files::identity(&m) == self.identity) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scratch() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-control-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Other local users must not enter the runtime folder or open the control socket.
+    #[test]
+    fn bind_keeps_the_runtime_folder_and_socket_private() {
+        let runtime = scratch();
+        let dir = runtime.join("vibeconsole");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(&dir), 0o755);
+        let server = Server::bind(&dir).expect("bind control socket");
+        assert_eq!(mode(&dir), 0o700, "runtime folder");
+        assert_eq!(mode(&dir.join("control.sock")), 0o600, "control socket");
+        assert!(!dir.join(".control.sock").exists());
+        drop(server);
+        fs::remove_dir_all(&runtime).unwrap();
+    }
+
+    #[test]
+    fn bind_creates_a_missing_runtime_folder_as_private() {
+        let runtime = scratch();
+        let dir = runtime.join("vibeconsole");
+        let server = Server::bind(&dir).expect("bind control socket");
+        assert_eq!(mode(&dir), 0o700, "runtime folder");
+        assert_eq!(mode(&dir.join("control.sock")), 0o600, "control socket");
+        drop(server);
+        fs::remove_dir_all(&runtime).unwrap();
+    }
+
+    #[test]
+    fn bind_refuses_a_runtime_folder_others_can_write() {
+        let runtime = scratch();
+        let dir = runtime.join("vibeconsole");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let Err(error) = Server::bind(&dir) else {
+            panic!("group-writable runtime folder was accepted");
+        };
+        assert!(
+            error.to_string().contains(
+                "VibeConsole runtime directory must be owned and writable only by this user"
+            ),
+            "{error}"
+        );
+        fs::remove_dir_all(&runtime).unwrap();
     }
 }

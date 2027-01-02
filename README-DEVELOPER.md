@@ -440,7 +440,7 @@ Ensure `~/.local/bin` is on PATH. Rebuilding alone does not update the installed
 
 ### Local control socket
 
-The terminal session and login service expose `$XDG_RUNTIME_DIR/vibeconsole/control.sock` with mode `0600`. Send one UTF-8 line per connection and read one reply. The socket accepts up to ten requests per second across clients. Requests while paused or transitioning get an `error` reply and expire with the connection.
+The terminal session and login service expose `$XDG_RUNTIME_DIR/vibeconsole/control.sock` with mode `0600` in a `0700` folder owned by this user. Send one UTF-8 line per connection and read one reply. The socket accepts up to ten requests per second across clients. Requests while paused or transitioning get an `error` reply and expire with the connection.
 
 - `state` returns `ok running` with the active MIDI and Xbox programs and Xbox layer.
 - `agent <name> <state>` updates a configured agent using the same states as `vibeconsole agent-status`.
