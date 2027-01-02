@@ -134,20 +134,27 @@ pub fn choose(found: &[Found], which: &Which) -> Result<usize, String> {
 }
 
 /// One driver at a time: they would share the trigger motors' socket. The lock lasts as long as
-/// the file returned. `check` asks without root, making no file.
+/// the file returned. The lock file is owner-only. `check` asks whether it is held, making no
+/// file, and needs the same rights as a driver run.
 pub fn lock(path: &Path, check: bool) -> Result<Option<fs::File>, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = match check {
         true => fs::File::open(path),
-        false => (fs::OpenOptions::new()
+        false => fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(false))
-        .open(path),
+            .truncate(false)
+            .mode(0o600)
+            .open(path),
     };
     let file = match file {
         Err(e) if check && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file.map_err(|e| format!("lock: {}: {e} (run it with sudo)", path.display()))?,
     };
+    // Tighten through the open fd so a leftover 0644 file cannot stay readable, and a path
+    // swap after open cannot chmod a different file.
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("lock: {}: {e}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => {
@@ -252,10 +259,23 @@ mod tests {
         assert!(!args("").unwrap().list);
     }
 
+    fn lock_file(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vibeconsole-xbox-lock-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
     #[test]
     fn a_second_driver_is_refused_while_one_runs() {
-        let name = format!("vibeconsole-xbox-lock-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
+        let path = lock_file("held");
         assert!(lock(&path, true).unwrap().is_none() && !path.exists());
         let running = lock(&path, false).unwrap();
         for check in [true, false] {
@@ -264,6 +284,52 @@ mod tests {
         }
         drop(running);
         assert!(lock(&path, true).is_ok() && lock(&path, false).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
+    /// A new lock file must not be readable by other local users: `flock(LOCK_EX)` works on a
+    /// read-only fd, so a 0644 file lets anyone hold the driver lock.
+    #[test]
+    fn a_new_lock_file_is_owner_only() {
+        let path = lock_file("new");
+        let held = lock(&path, false).unwrap();
+        assert_eq!(mode(&path), 0o600, "new lock file");
+        drop(held);
+        fs::remove_file(path).unwrap();
+    }
+
+    /// An older driver left the lock 0644. The next open tightens it through the open fd.
+    #[test]
+    fn an_existing_lock_file_is_tightened_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = lock_file("tighten");
+        fs::write(&path, []).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode(&path), 0o644);
+        let held = lock(&path, false).unwrap();
+        assert_eq!(mode(&path), 0o600, "existing lock file");
+        drop(held);
+        fs::remove_file(path).unwrap();
+    }
+
+    /// `--check` asks whether another driver holds the lock, making no file, and still refuses
+    /// a second holder. After a 0644 file is left behind, check tightens it too.
+    #[test]
+    fn check_makes_no_file_and_still_sees_a_held_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = lock_file("check");
+        assert!(lock(&path, true).unwrap().is_none() && !path.exists());
+        fs::write(&path, []).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let checked = lock(&path, true).unwrap();
+        assert!(checked.is_some());
+        assert_eq!(mode(&path), 0o600, "check tightens an existing lock file");
+        drop(checked);
+        let running = lock(&path, false).unwrap();
+        let error = lock(&path, true).unwrap_err();
+        assert!(error.starts_with("lock: another"), "{error}");
+        drop(running);
+        assert!(lock(&path, true).unwrap().is_some());
         fs::remove_file(path).unwrap();
     }
 
