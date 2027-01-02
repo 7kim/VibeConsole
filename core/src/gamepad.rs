@@ -1208,7 +1208,8 @@ fn trigger_motion(event: gilrs::EventType) -> Option<Motion> {
 
 /// A trigger presses at the tuned fire point and releases 5% under it, so resting a
 /// finger on it doesn't chatter. A stick direction presses at half travel (or the dead
-/// zone, if larger) and releases once back inside the dead zone; drift never fires.
+/// zone, if larger) and stays held while the axis is still at or past the dead zone;
+/// it releases once back inside the dead zone; drift never fires.
 pub fn analog(
     down: &mut HashSet<Control>,
     analog: &mut Analog,
@@ -1314,7 +1315,7 @@ pub fn analog(
             for (n, sign) in [(positive, 1.0), (negative, -1.0)] {
                 let control = at(n);
                 let toward = value * sign > 0.0;
-                if !(toward && percent > dead && down.contains(&control)) {
+                if !(toward && percent >= dead && down.contains(&control)) {
                     set(down, control, false, &mut changes);
                 }
             }
@@ -4064,6 +4065,71 @@ mod tests {
         );
         assert_eq!(pad.left, (0.0, -0.05));
         assert_eq!(pad.lt, 0.31);
+    }
+
+    /// A held stick direction stays held at the dead-zone edge. Press is at half travel or
+    /// the dead zone, if larger; hold lasts while the axis is still at or past the dead
+    /// zone. Reporting that edge must not release and press again in the same call.
+    #[test]
+    fn a_held_stick_direction_stays_held_at_the_dead_zone() {
+        let up = Control::button(STICK_BASE); // Left stick up
+        for dead_zone in [15_u8, 49, 50, 90] {
+            let tuning = crate::mappings::Tuning {
+                dead_zone,
+                ..Default::default()
+            };
+            let mut pad = Analog::default();
+            let mut down = HashSet::new();
+            let mut feed = |y| {
+                analog(
+                    &mut down,
+                    &mut pad,
+                    Motion::Axis(gilrs::Axis::LeftStickY, y),
+                    &tuning,
+                )
+            };
+            let press = f32::from(dead_zone.max(50)) / 100.0;
+            let dead = f32::from(dead_zone) / 100.0;
+            if dead_zone < 50 {
+                assert!(
+                    feed(0.4).is_empty(),
+                    "dead {dead_zone}: under half travel fires nothing"
+                );
+            }
+            assert_eq!(
+                feed(press.max(0.6)),
+                [Change::Event(Event::Press(up))],
+                "dead {dead_zone}: a full push presses"
+            );
+            let at_edge = feed(dead);
+            assert!(
+                at_edge.is_empty(),
+                "dead {dead_zone}: the dead-zone edge keeps the hold, got {at_edge:?}"
+            );
+            let inside = f32::from(dead_zone.saturating_sub(1)) / 100.0;
+            assert_eq!(
+                feed(inside),
+                [Change::Event(Event::Release(up, ReleaseType::ButtonUp))],
+                "dead {dead_zone}: back inside the dead zone releases"
+            );
+            if dead_zone < 50 {
+                assert!(
+                    feed(dead).is_empty(),
+                    "dead {dead_zone}: the edge alone does not press below half travel"
+                );
+            } else {
+                assert_eq!(
+                    feed(dead),
+                    [Change::Event(Event::Press(up))],
+                    "dead {dead_zone}: a fresh push to the press point presses once"
+                );
+                let held_again = feed(dead);
+                assert!(
+                    held_again.is_empty(),
+                    "dead {dead_zone}: holding the press point does not fire again, got {held_again:?}"
+                );
+            }
+        }
     }
 
     /// v7 ticket 09: holding LB switches to layer 2. The switch is a transition: a button
