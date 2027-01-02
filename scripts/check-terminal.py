@@ -537,7 +537,9 @@ def toggle_panel(r):
     assert re.search(r"hard\s+press\s+from\s+\d+", plain), plain
     assert all(len(line) < 50 for line in plain.splitlines()), plain
     fcntl.ioctl(r.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-    read_until(master, b"Release all")
+    # After the detect notice, Live can shrink to the selected row, so "Release all"
+    # may leave the 24×100 frame. The tab bar still names the later tabs at 100 columns.
+    read_until(master, b"Apps & profiles")
     go(master, "Run", "/quit")
 
 
