@@ -137,15 +137,18 @@ pub fn choose(found: &[Found], which: &Which) -> Result<usize, String> {
 /// the file returned. The lock file is owner-only. `check` asks whether it is held, making no
 /// file, and needs the same rights as a driver run.
 pub fn lock(path: &Path, check: bool) -> Result<Option<fs::File>, String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = match check {
         true => fs::File::open(path),
-        false => fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path),
+        false => {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path)
+        }
     };
     let file = match file {
         Err(e) if check && e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -153,8 +156,12 @@ pub fn lock(path: &Path, check: bool) -> Result<Option<fs::File>, String> {
     };
     // Tighten through the open fd so a leftover 0644 file cannot stay readable, and a path
     // swap after open cannot chmod a different file.
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("lock: {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("lock: {}: {e}", path.display()))?;
+    }
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => {
