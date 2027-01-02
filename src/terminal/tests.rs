@@ -33388,6 +33388,10 @@ fn control_socket_handles_requests_without_real_desktop_output() {
     drop(UnixListener::bind(&path).unwrap()); // a pathname left after a crashed session
     ui.control_socket = Some(crate::control_socket::Server::bind(&socket_dir).unwrap());
     assert_eq!(
+        std::fs::metadata(&socket_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
