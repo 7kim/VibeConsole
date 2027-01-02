@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read};
 use std::time::{Duration, Instant};
 use vibeconsole_core::button_devices::{IsDown, on_device};
 use vibeconsole_core::key::Key;
-use vibeconsole_core::system::sockets::{UnixListener, UnixStream};
+use vibeconsole_core::system::sockets::UnixStream;
 
 /// The picked keys being caught. Dropping it gives them back.
 pub struct Caught {
@@ -250,18 +250,32 @@ pub fn catch(keys: &[u16]) -> Result<Caught> {
 }
 
 fn catch_in(dir: &std::path::Path, keys: &[u16]) -> Result<Caught> {
+    catch_with(dir, keys, crate::actions::gdbus_output)
+}
+
+fn catch_with(
+    dir: &std::path::Path,
+    keys: &[u16],
+    gdbus: impl FnMut(&[String]) -> Result<String>,
+) -> Result<Caught> {
     crate::control_socket::private_dir(dir)?;
     let path = dir.join(format!("keys-{}.sock", std::process::id()));
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
+    let pending = dir.join(format!(".keys-{}.sock", std::process::id()));
+    for leftover in [&path, &pending] {
+        match std::fs::remove_file(leftover) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(format!("keyboard keys socket: {e}").into());
+            }
+            _ => {}
+        }
     }
-    let listener = UnixListener::bind(&path)?;
+    // Bind under a private name, chmod, then rename so `keys-<pid>.sock` never appears
+    // with the umask-dependent mode `bind` gives a new Unix socket.
+    let listener = crate::control_socket::bind_published(&path, "keyboard keys socket")?;
     let asked = (|| {
-        vibeconsole_core::system::files::make_owner_only(&path)?;
         listener.set_nonblocking(true)?;
         let text = path.to_str().ok_or("the runtime folder isn't valid text")?;
-        ask(keys, text, crate::actions::gdbus_output)
+        ask(keys, text, gdbus)
     })();
     // The extension has connected by the time it replies; the path is needed no more.
     let removed = std::fs::remove_file(&path);
@@ -307,7 +321,134 @@ fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
+    use std::fs::{self, DirBuilder};
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scratch() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-keys-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Directory events, so the test can see whether `keys-….sock` was created in place.
+    struct Watch {
+        fd: i32,
+    }
+
+    impl Watch {
+        fn new(dir: &Path) -> Self {
+            let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+            assert!(fd >= 0, "inotify: {}", std::io::Error::last_os_error());
+            let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+            let wd = unsafe {
+                libc::inotify_add_watch(
+                    fd,
+                    path.as_ptr(),
+                    libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB | libc::IN_DELETE,
+                )
+            };
+            assert!(
+                wd >= 0,
+                "inotify watch: {}",
+                std::io::Error::last_os_error()
+            );
+            Self { fd }
+        }
+
+        fn events(&self) -> Vec<(u32, String)> {
+            let mut buf = [0u8; 4096];
+            let mut found = Vec::new();
+            loop {
+                let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let mut at = 0;
+                while at + 16 <= n as usize {
+                    let event_mask = u32::from_ne_bytes(buf[at + 4..at + 8].try_into().unwrap());
+                    let len =
+                        u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap()) as usize;
+                    let name_at = at + 16;
+                    let name_end = name_at + len;
+                    if name_end > n as usize {
+                        break;
+                    }
+                    let raw = &buf[name_at..name_end];
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    found.push((
+                        event_mask,
+                        String::from_utf8_lossy(&raw[..end]).into_owned(),
+                    ));
+                    at = name_end;
+                }
+            }
+            found
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            unsafe { libc::close(self.fd) };
+        }
+    }
+
+    /// The extension is given `keys-<pid>.sock`, and that name is never created with the
+    /// umask-dependent bind mode: it appears only after the socket is owner-only.
+    #[test]
+    fn catch_keeps_the_keys_socket_private_until_the_extension_connects() {
+        let runtime = scratch();
+        let dir = runtime.join("vibeconsole");
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let watch = Watch::new(&dir);
+        let public = format!("keys-{}.sock", std::process::id());
+        let mut client = None;
+        let caught = catch_with(&dir, &[67], |call| {
+            let socket = call.last().expect("CatchKeys names a socket").clone();
+            assert_eq!(
+                Path::new(&socket).file_name().and_then(|n| n.to_str()),
+                Some(public.as_str()),
+                "the extension is given the final socket name"
+            );
+            assert_eq!(mode(Path::new(&socket)), 0o600, "keys socket");
+            client = Some(UnixStream::connect(&socket).expect("connect to keys socket"));
+            Ok("([uint32 67],)\n".into())
+        })
+        .expect("catch keys");
+        assert_eq!(caught.asked, [67]);
+        let events = watch.events();
+        assert!(
+            !events
+                .iter()
+                .any(|(mask, name)| mask & libc::IN_CREATE != 0 && name == &public),
+            "keys socket was created at its public name: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(mask, name)| mask & libc::IN_MOVED_TO != 0 && name == &public),
+            "keys socket never appeared under its public name: {events:?}"
+        );
+        assert!(!dir.join(&public).exists());
+        assert!(!dir.join(format!(".{public}")).exists());
+        drop(client);
+        drop(caught);
+        fs::remove_dir_all(&runtime).unwrap();
+    }
 
     #[test]
     fn the_extension_is_asked_for_only_the_picked_keys_and_its_refusals_are_named() {
